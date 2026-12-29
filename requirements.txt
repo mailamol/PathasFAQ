@@ -1,5 +1,8 @@
 flask
 flask-login
+flask-wtf
 openai
 python-dotenv
 werkzeug
+PyPDF2
+python-docx

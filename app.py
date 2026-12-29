@@ -2,6 +2,7 @@ import os
 import sqlite3
 from flask import Flask, render_template, request, redirect, url_for, flash
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
+from flask_wtf import CSRFProtect
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from dotenv import load_dotenv
@@ -19,6 +20,8 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'database', '
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'admin_login'
+
+csrf = CSRFProtect(app)
 
 class User(UserMixin):
     def __init__(self, id, username):
@@ -45,8 +48,15 @@ def init_db():
     conn.execute('CREATE TABLE IF NOT EXISTS topics (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)')
     conn.execute('CREATE TABLE IF NOT EXISTS documents (id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT NOT NULL, filepath TEXT NOT NULL, content TEXT, uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)')
     conn.execute('CREATE TABLE IF NOT EXISTS qa_database (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, question TEXT NOT NULL, answer TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)')
-    conn.execute('CREATE TABLE IF NOT EXISTS unanswered_questions (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, question TEXT NOT NULL, status TEXT DEFAULT \'pending\', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)')
+    conn.execute('CREATE TABLE IF NOT EXISTS unanswered_questions (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, question TEXT NOT NULL, status TEXT DEFAULT \'pending\', answer TEXT, resolved_at TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)')
     conn.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL)')
+
+    # Lightweight migration: older databases may lack the answer/resolved_at columns
+    uq_columns = [row['name'] for row in conn.execute('PRAGMA table_info(unanswered_questions)').fetchall()]
+    if 'answer' not in uq_columns:
+        conn.execute('ALTER TABLE unanswered_questions ADD COLUMN answer TEXT')
+    if 'resolved_at' not in uq_columns:
+        conn.execute('ALTER TABLE unanswered_questions ADD COLUMN resolved_at TIMESTAMP')
     
     default_settings = {
         'website_name': 'PathasFAQ',
@@ -79,6 +89,38 @@ def get_settings():
 @app.context_processor
 def inject_settings():
     return dict(settings=get_settings())
+
+def extract_text(filepath):
+    """Extract plain text from an uploaded knowledge-base document.
+
+    Supported formats:
+      - .pdf  -> PyPDF2 (text extracted page by page)
+      - .docx -> python-docx (paragraphs + tables)
+      - anything else (.txt, legacy .doc, ...) -> naive text-read fallback
+
+    Returns the extracted text, or an empty string if extraction fails.
+    """
+    ext = os.path.splitext(filepath)[1].lower()
+    try:
+        if ext == '.pdf':
+            from PyPDF2 import PdfReader
+            reader = PdfReader(filepath)
+            pages = [(page.extract_text() or '') for page in reader.pages]
+            return '\n\n'.join(pages).strip()
+        if ext == '.docx':
+            import docx
+            document = docx.Document(filepath)
+            parts = [p.text for p in document.paragraphs]
+            for table in document.tables:
+                for row in table.rows:
+                    parts.append(' '.join(cell.text for cell in row.cells))
+            return '\n'.join(parts).strip()
+        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+            return f.read()
+    except Exception as e:
+        print('Document extraction error:', e)
+        return ''
+
 def generate_ai_answer(query, topic_id):
     conn = get_db_connection()
     docs = conn.execute('SELECT content FROM documents WHERE content IS NOT NULL AND content != ""').fetchall()
@@ -186,8 +228,9 @@ def admin_dashboard():
     documents = conn.execute('SELECT * FROM documents ORDER BY uploaded_at DESC').fetchall()
     qa_list = conn.execute('SELECT qa.*, t.name as topic_name FROM qa_database qa LEFT JOIN topics t ON qa.topic_id = t.id ORDER BY qa.created_at DESC').fetchall()
     unanswered = conn.execute('SELECT uq.*, t.name as topic_name FROM unanswered_questions uq LEFT JOIN topics t ON uq.topic_id = t.id WHERE uq.status = \'pending\' ORDER BY uq.created_at DESC').fetchall()
+    resolved = conn.execute('SELECT uq.*, t.name as topic_name FROM unanswered_questions uq LEFT JOIN topics t ON uq.topic_id = t.id WHERE uq.status = \'resolved\' ORDER BY COALESCE(uq.resolved_at, uq.created_at) DESC').fetchall()
     conn.close()
-    return render_template('admin.html', topics=topics, documents=documents, qa_list=qa_list, unanswered=unanswered)
+    return render_template('admin.html', topics=topics, documents=documents, qa_list=qa_list, unanswered=unanswered, resolved=resolved)
 
 @app.route('/admin/topic/add', methods=['POST'])
 @login_required
@@ -224,17 +267,14 @@ def admin_upload_document():
         filename = secure_filename(file.filename)
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
         file.save(filepath)
-        content = ""
-        try:
-            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
-        except:
-            pass
+        content = extract_text(filepath)
         conn = get_db_connection()
         conn.execute('INSERT INTO documents (filename, filepath, content) VALUES (?, ?, ?)', (filename, filepath, content))
         conn.commit()
         conn.close()
         flash('Document uploaded successfully.', 'success')
+        if not content.strip():
+            flash('No readable text could be extracted from this file, so the AI answer generator cannot use it yet.', 'warning')
     return redirect(url_for('admin_dashboard'))
 
 @app.route('/admin/document/delete/<int:doc_id>', methods=['POST'])
@@ -261,7 +301,7 @@ def admin_answer_unanswered(uq_id):
     if uq and answer:
         t_id = topic_id if topic_id else (uq['topic_id'] or 1)
         conn.execute('INSERT INTO qa_database (topic_id, question, answer) VALUES (?, ?, ?)', (t_id, uq['question'], answer))
-        conn.execute("UPDATE unanswered_questions SET status = 'resolved' WHERE id = ?", (uq_id,))
+        conn.execute("UPDATE unanswered_questions SET status = 'resolved', answer = ?, resolved_at = CURRENT_TIMESTAMP WHERE id = ?", (answer, uq_id))
         conn.commit()
         flash('Answer published successfully.', 'success')
     conn.close()
@@ -271,10 +311,14 @@ def admin_answer_unanswered(uq_id):
 @login_required
 def admin_delete_unanswered(uq_id):
     conn = get_db_connection()
+    uq = conn.execute('SELECT status FROM unanswered_questions WHERE id = ?', (uq_id,)).fetchone()
     conn.execute('DELETE FROM unanswered_questions WHERE id = ?', (uq_id,))
     conn.commit()
     conn.close()
-    flash('Unanswered question dismissed.', 'info')
+    if uq and uq['status'] == 'resolved':
+        flash('Resolved question removed from history.', 'info')
+    else:
+        flash('Unanswered question dismissed.', 'info')
     return redirect(url_for('admin_dashboard'))
 
 @app.route('/admin/qa/add', methods=['POST'])
