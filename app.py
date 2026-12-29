@@ -79,6 +79,45 @@ def get_settings():
 @app.context_processor
 def inject_settings():
     return dict(settings=get_settings())
+def generate_ai_answer(query, topic_id):
+    conn = get_db_connection()
+    docs = conn.execute('SELECT content FROM documents WHERE content IS NOT NULL AND content != ""').fetchall()
+    conn.close()
+    doc_corpus = "\n\n".join([d['content'] for d in docs])
+    if not doc_corpus:
+        return None
+    api_key = os.getenv('OPENAI_API_KEY')
+    if api_key:
+        try:
+            import openai
+            client = openai.OpenAI(api_key=api_key)
+            response = client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": "You are a scholarly assistant for Madhava philosophy (Dvaita Vedanta). Answer the user's question STRICTLY and ONLY using the provided document corpus. If the answer cannot be found in the provided documents, respond with 'NOT_FOUND'."},
+                    {"role": "user", "content": f"Documents:\n{doc_corpus}\n\nQuestion: {query}"}
+                ],
+                temperature=0.2
+            )
+            ans = response.choices[0].message.content.strip()
+            if "NOT_FOUND" in ans or len(ans) < 10:
+                return None
+            return ans
+        except Exception as e:
+            print("AI Generation Error:", e)
+    query_words = [w for w in query.lower().split() if len(w) > 3]
+    best_match = None
+    max_overlap = 0
+    for paragraph in doc_corpus.split('\n\n'):
+        p_lower = paragraph.lower()
+        overlap = sum(1 for w in query_words if w in p_lower)
+        if overlap > max_overlap and overlap >= 2:
+            max_overlap = overlap
+            best_match = paragraph.strip()
+    if best_match:
+        return f"Based on the uploaded documents: {best_match}"
+    return None
+
 @app.route('/')
 def index():
     conn = get_db_connection()
@@ -99,12 +138,21 @@ def index():
         conn.close()
         
         if not results:
-            conn = get_db_connection()
-            t_id = selected_topic if selected_topic else None
-            conn.execute('INSERT INTO unanswered_questions (topic_id, question) VALUES (?, ?)', (t_id, query))
-            conn.commit()
-            conn.close()
-            unanswered_message = "Your question is not found in our database. It has been sent to the admin and an answer will be uploaded at a later time."
+            generated_answer = generate_ai_answer(query, selected_topic)
+            if generated_answer:
+                conn = get_db_connection()
+                t_id = selected_topic if selected_topic else 1
+                conn.execute('INSERT INTO qa_database (topic_id, question, answer) VALUES (?, ?, ?)', (t_id, query, generated_answer))
+                conn.commit()
+                results = conn.execute('SELECT qa.*, t.name as topic_name FROM qa_database qa JOIN topics t ON qa.topic_id = t.id WHERE qa.question = ?', (query,)).fetchall()
+                conn.close()
+            else:
+                conn = get_db_connection()
+                t_id = selected_topic if selected_topic else None
+                conn.execute('INSERT INTO unanswered_questions (topic_id, question) VALUES (?, ?)', (t_id, query))
+                conn.commit()
+                conn.close()
+                unanswered_message = "Your question is not found in our database. It has been sent to the admin and an answer will be uploaded at a later time."
 
     return render_template('index.html', topics=topics, results=results, selected_topic=selected_topic, query=query, unanswered_message=unanswered_message)
 
