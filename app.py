@@ -267,6 +267,16 @@ def admin_answer_unanswered(uq_id):
     conn.close()
     return redirect(url_for('admin_dashboard'))
 
+@app.route('/admin/unanswered/delete/<int:uq_id>', methods=['POST'])
+@login_required
+def admin_delete_unanswered(uq_id):
+    conn = get_db_connection()
+    conn.execute('DELETE FROM unanswered_questions WHERE id = ?', (uq_id,))
+    conn.commit()
+    conn.close()
+    flash('Unanswered question dismissed.', 'info')
+    return redirect(url_for('admin_dashboard'))
+
 @app.route('/admin/qa/add', methods=['POST'])
 @login_required
 def admin_add_qa():
