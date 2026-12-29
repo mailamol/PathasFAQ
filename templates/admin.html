@@ -8,96 +8,97 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
         :root {
-            --sidebar-width: 260px;
             --primary-navy: #162447;
             --accent-blue: #1f4068;
             --accent-gold: #f5b942;
-            --bg-light: #f4f6f9;
+            --page-bg: #eef1f6;
+            --card-border: #e4e9f1;
         }
         body {
-            background-color: var(--bg-light);
+            background-color: var(--page-bg);
             font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
             color: #2c3e50;
         }
-        .sidebar {
-            background: linear-gradient(180deg, var(--primary-navy) 0%, var(--accent-blue) 100%);
+        /* Safety net: modals must NEVER render as visible page content,
+           even if the Bootstrap CDN stylesheet fails to load. */
+        .modal { display: none; }
+        html { scroll-behavior: smooth; }
+
+        /* ===== Header (static, part of the normal page flow) ===== */
+        .admin-header {
+            background: linear-gradient(135deg, var(--primary-navy) 0%, var(--accent-blue) 100%);
             color: #ffffff;
-            width: var(--sidebar-width);
-            height: 100vh;
-            position: fixed;
-            top: 0;
-            left: 0;
-            z-index: 1000;
-            display: flex;
-            flex-direction: column;
-            box-shadow: 4px 0 15px rgba(0,0,0,0.08);
+            padding: 1.1rem 0;
+            box-shadow: 0 2px 12px rgba(22, 36, 71, 0.25);
         }
-        .sidebar-brand {
-            padding: 1.5rem 1.25rem;
-            border-bottom: 1px solid rgba(255,255,255,0.12);
-        }
-        .sidebar .nav-link {
-            color: rgba(255,255,255,0.78);
-            padding: 0.75rem 1rem;
-            margin: 0.2rem 0.75rem;
-            border-radius: 0.6rem;
-            font-weight: 500;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            transition: all 0.2s ease;
-        }
-        .sidebar .nav-link:hover,
-        .sidebar .nav-link.active {
-            background-color: rgba(255,255,255,0.14);
-            color: #ffffff;
-        }
-        .sidebar-footer {
-            margin-top: auto;
-            padding: 1rem 1.25rem;
-            border-top: 1px solid rgba(255,255,255,0.12);
-        }
-        .main-wrapper {
-            margin-left: var(--sidebar-width);
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }
-        .topbar {
-            background: #ffffff;
-            padding: 1rem 2rem;
-            border-bottom: 1px solid #e3e6f0;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            position: sticky;
-            top: 0;
-            z-index: 900;
-        }
-        .content-area {
-            padding: 2rem;
-            max-width: 1320px;
-            width: 100%;
+        .header-inner {
+            max-width: 1200px;
             margin: 0 auto;
+            padding: 0 1.25rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 0.75rem 1.5rem;
         }
-        .stat-card {
+        .brand { display: flex; align-items: center; gap: 0.75rem; }
+        .brand-icon {
+            width: 42px; height: 42px; border-radius: 0.7rem;
+            background: rgba(255,255,255,0.12);
+            display: flex; align-items: center; justify-content: center;
+            color: var(--accent-gold); font-size: 1.15rem; flex-shrink: 0;
+        }
+        .brand h1 { font-size: 1.15rem; font-weight: 700; margin: 0; }
+        .brand small { display: block; color: rgba(255,255,255,0.6); font-size: 0.75rem; }
+        .header-nav { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+        .header-nav a {
+            color: rgba(255,255,255,0.82);
+            text-decoration: none;
+            font-size: 0.875rem;
+            font-weight: 500;
+            padding: 0.4rem 0.85rem;
+            border-radius: 2rem;
+            transition: background-color 0.2s ease, color 0.2s ease;
+            white-space: nowrap;
+        }
+        .header-nav a:hover,
+        .header-nav a.active { background: rgba(255,255,255,0.16); color: #ffffff; }
+        .header-actions { display: flex; align-items: center; gap: 0.5rem; }
+        .header-actions .user-chip {
+            color: rgba(255,255,255,0.85);
+            font-size: 0.85rem;
+            margin-right: 0.25rem;
+        }
+        .btn-header {
+            border: 1px solid rgba(255,255,255,0.35);
+            background: transparent;
+            color: #ffffff;
+            font-size: 0.82rem;
+            padding: 0.35rem 0.8rem;
+            border-radius: 0.5rem;
+            text-decoration: none;
+            transition: background-color 0.2s ease;
+        }
+        .btn-header:hover { background: rgba(255,255,255,0.14); color: #ffffff; }
+        .btn-header.btn-logout { background: #e74c3c; border-color: #e74c3c; }
+        .btn-header.btn-logout:hover { background: #c0392b; }
+
+        /* ===== Page content ===== */
+        .page-wrap {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 1.75rem 1.25rem 3.5rem;
+        }
+        .panel {
             background: #ffffff;
-            border: 1px solid #e9ecef;
+            border: 1px solid var(--card-border);
             border-radius: 0.9rem;
-            padding: 1.25rem 1.5rem;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.03);
-        }
-        .section-card {
-            background: #ffffff;
-            border: 1px solid #e9ecef;
-            border-radius: 1rem;
-            box-shadow: 0 4px 16px rgba(0,0,0,0.04);
-            margin-bottom: 2rem;
+            box-shadow: 0 2px 10px rgba(22, 36, 71, 0.04);
+            margin-bottom: 1.75rem;
             overflow: hidden;
         }
-        .section-header {
-            padding: 1.25rem 1.5rem;
-            background: #ffffff;
+        .panel-head {
+            padding: 1.1rem 1.5rem;
             border-bottom: 1px solid #edf0f5;
             display: flex;
             justify-content: space-between;
@@ -105,372 +106,382 @@
             flex-wrap: wrap;
             gap: 0.75rem;
         }
-        .section-body {
-            padding: 1.5rem;
+        .panel-head h2 {
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: var(--primary-navy);
+            margin: 0 0 0.15rem;
         }
+        .panel-head .sub { color: #7a8699; font-size: 0.83rem; margin: 0; }
+        .panel-body { padding: 1.5rem; }
+        .section-anchor { scroll-margin-top: 1.5rem; }
+
+        /* ===== Stat cards ===== */
+        .stat-card {
+            background: #ffffff;
+            border: 1px solid var(--card-border);
+            border-radius: 0.9rem;
+            padding: 1.1rem 1.35rem;
+            box-shadow: 0 2px 10px rgba(22, 36, 71, 0.04);
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+            height: 100%;
+        }
+        .stat-icon {
+            width: 46px; height: 46px; border-radius: 0.7rem;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 1.15rem; flex-shrink: 0;
+        }
+        .stat-card .num { font-size: 1.4rem; font-weight: 700; line-height: 1.1; color: var(--primary-navy); }
+        .stat-card .lbl { color: #7a8699; font-size: 0.8rem; }
+
+        /* ===== Unanswered question items ===== */
         .uq-item {
             background: #f9fbfd;
             border: 1px solid #e3eaf3;
             border-left: 4px solid var(--accent-gold);
-            border-radius: 0.75rem;
-            padding: 1.25rem;
-            margin-bottom: 1rem;
+            border-radius: 0.7rem;
+            padding: 1.1rem 1.25rem;
+            margin-bottom: 0.9rem;
         }
         .uq-item:last-child { margin-bottom: 0; }
-        .stat-icon {
-            width: 48px;
-            height: 48px;
-            border-radius: 0.75rem;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 1.25rem;
-            flex-shrink: 0;
-        }
-        .section-anchor { scroll-margin-top: 90px; }
-        .empty-state {
-            text-align: center;
-            padding: 2.5rem 1rem;
-            color: #8a97a8;
-        }
-        .empty-state i { font-size: 2rem; margin-bottom: 0.75rem; opacity: 0.5; }
+
+        /* ===== Misc ===== */
+        .empty-state { text-align: center; padding: 2.25rem 1rem; color: #8a97a8; }
+        .empty-state i { font-size: 1.9rem; margin-bottom: 0.6rem; opacity: 0.55; }
         .topic-chip {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.5rem;
-            background: #f1f4f9;
-            border: 1px solid #dfe6ef;
-            border-radius: 2rem;
-            padding: 0.45rem 1rem;
-            font-weight: 500;
+            display: inline-flex; align-items: center; gap: 0.5rem;
+            background: #f1f4f9; border: 1px solid #dfe6ef;
+            border-radius: 2rem; padding: 0.4rem 0.95rem; font-weight: 500; font-size: 0.9rem;
         }
         .topic-chip form { display: inline; }
-        .topic-chip .btn-chip-delete {
-            border: none;
-            background: transparent;
-            color: #c0392b;
-            padding: 0 0.15rem;
-            line-height: 1;
+        .btn-chip-delete {
+            border: none; background: transparent; color: #c0392b;
+            padding: 0 0.15rem; line-height: 1; font-size: 0.9rem;
         }
+        .btn-chip-delete:hover { color: #922b21; }
         .modal-content { border-radius: 0.9rem; border: none; }
         .modal-header { border-bottom: 1px solid #edf0f5; }
         .modal-footer { border-top: 1px solid #edf0f5; }
-        html { scroll-behavior: smooth; }
-        @media (max-width: 991px) {
-            .sidebar { width: 100%; height: auto; position: relative; }
-            .main-wrapper { margin-left: 0; }
-            .topbar { padding: 1rem 1.25rem; }
-            .content-area { padding: 1.25rem; }
+        .nav-badge {
+            background: var(--accent-gold);
+            color: #162447;
+            font-size: 0.72rem;
+            font-weight: 700;
+            border-radius: 1rem;
+            padding: 0.1rem 0.45rem;
+            margin-left: 0.3rem;
+        }
+        @media (max-width: 767px) {
+            .header-inner { flex-direction: column; align-items: flex-start; }
+            .header-nav { width: 100%; }
+            .panel-body { padding: 1.15rem; }
         }
     </style>
 </head>
 <body>
 
-    <!-- ===== Sidebar ===== -->
-    <aside class="sidebar">
-        <div class="sidebar-brand">
-            <h5 class="fw-bold mb-0"><i class="fas fa-landmark me-2"></i>{{ settings.website_name }}</h5>
-            <small class="text-white-50">Admin Panel</small>
-        </div>
-        <nav class="nav flex-column pt-2">
-            <a href="#unanswered-section" class="nav-link sidebar-link"><i class="fas fa-inbox me-2"></i> Unanswered Questions
-                <span class="badge bg-warning text-dark">{{ unanswered|length }}</span>
-            </a>
-            <a href="#topics-section" class="nav-link sidebar-link"><i class="fas fa-tags me-2"></i> Topics</a>
-            <a href="#documents-section" class="nav-link sidebar-link"><i class="fas fa-file-arrow-up me-2"></i> Documents</a>
-            <a href="#qa-section" class="nav-link sidebar-link"><i class="fas fa-database me-2"></i> Q&amp;A Database</a>
-            <a href="#settings-section" class="nav-link sidebar-link"><i class="fas fa-sliders me-2"></i> Website Settings</a>
-            <a href="#security-section" class="nav-link sidebar-link"><i class="fas fa-key me-2"></i> Change Password</a>
-        </nav>
-        <div class="sidebar-footer">
-            <a href="{{ url_for('index') }}" class="btn btn-outline-light btn-sm w-100 mb-2"><i class="fas fa-house me-1"></i> View Website</a>
-            <a href="{{ url_for('logout') }}" class="btn btn-sm w-100" style="background:#e74c3c;color:#fff;"><i class="fas fa-right-from-bracket me-1"></i> Logout</a>
-        </div>
-    </aside>
-    <!-- ===== Main ===== -->
-    <div class="main-wrapper">
-        <div class="topbar">
-            <div>
-                <h4 class="fw-bold mb-0" style="color:var(--primary-navy);">Dashboard</h4>
-                <small class="text-muted">Manage your FAQ knowledge base</small>
-            </div>
-            <div class="d-flex align-items-center gap-3">
-                <span class="text-muted d-none d-md-inline"><i class="fas fa-user-shield me-1"></i> {{ current_user.username }}</span>
-                <a href="{{ url_for('index') }}" class="btn btn-sm btn-outline-secondary"><i class="fas fa-house me-1"></i> Website</a>
-                <a href="{{ url_for('logout') }}" class="btn btn-sm btn-outline-danger d-md-none"><i class="fas fa-right-from-bracket"></i></a>
-            </div>
-        </div>
-
-        <div class="content-area">
-
-            {% with messages = get_flashed_messages(with_categories=true) %}
-                {% if messages %}
-                    {% for category, message in messages %}
-                        <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
-                            {{ message }}
-                            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                        </div>
-                    {% endfor %}
-                {% endif %}
-            {% endwith %}
-
-            <!-- ===== Stat Cards ===== -->
-            <div class="row g-3 mb-4">
-                <div class="col-6 col-lg-3">
-                    <div class="stat-card d-flex align-items-center gap-3">
-                        <div class="stat-icon" style="background:#fef5e3;color:#d69e2e;"><i class="fas fa-inbox"></i></div>
-                        <div>
-                            <div class="fw-bold fs-4">{{ unanswered|length }}</div>
-                            <small class="text-muted">Pending Questions</small>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-6 col-lg-3">
-                    <div class="stat-card d-flex align-items-center gap-3">
-                        <div class="stat-icon" style="background:#e8f0fe;color:#1f4068;"><i class="fas fa-tags"></i></div>
-                        <div>
-                            <div class="fw-bold fs-4">{{ topics|length }}</div>
-                            <small class="text-muted">Topics</small>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-6 col-lg-3">
-                    <div class="stat-card d-flex align-items-center gap-3">
-                        <div class="stat-icon" style="background:#e6f7f1;color:#1e8e6a;"><i class="fas fa-file-lines"></i></div>
-                        <div>
-                            <div class="fw-bold fs-4">{{ documents|length }}</div>
-                            <small class="text-muted">Documents</small>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-6 col-lg-3">
-                    <div class="stat-card d-flex align-items-center gap-3">
-                        <div class="stat-icon" style="background:#f3e8fd;color:#7d3cba;"><i class="fas fa-database"></i></div>
-                        <div>
-                            <div class="fw-bold fs-4">{{ qa_list|length }}</div>
-                            <small class="text-muted">Q&amp;A Entries</small>
-                        </div>
-                    </div>
+    <!-- ===== Header (static, scrolls with the page — no fixed/sticky layers) ===== -->
+    <header class="admin-header">
+        <div class="header-inner">
+            <div class="brand">
+                <div class="brand-icon"><i class="fas fa-landmark"></i></div>
+                <div>
+                    <h1>{{ settings.website_name }}</h1>
+                    <small>Admin Panel &middot; {{ settings.tagline }}</small>
                 </div>
             </div>
-            <!-- ===== Unanswered Questions ===== -->
-            <div id="unanswered-section" class="section-card section-anchor">
-                <div class="section-header">
+            <nav class="header-nav" aria-label="Dashboard sections">
+                <a href="#unanswered-section"><i class="fas fa-inbox me-1"></i>Unanswered<span class="nav-badge">{{ unanswered|length }}</span></a>
+                <a href="#topics-section"><i class="fas fa-tags me-1"></i>Topics</a>
+                <a href="#documents-section"><i class="fas fa-file-arrow-up me-1"></i>Documents</a>
+                <a href="#qa-section"><i class="fas fa-database me-1"></i>Q&amp;A</a>
+                <a href="#settings-section"><i class="fas fa-sliders me-1"></i>Settings</a>
+                <a href="#security-section"><i class="fas fa-key me-1"></i>Password</a>
+            </nav>
+            <div class="header-actions">
+                <span class="user-chip d-none d-md-inline"><i class="fas fa-user-shield me-1"></i>{{ current_user.username }}</span>
+                <a href="{{ url_for('index') }}" class="btn-header"><i class="fas fa-house me-1"></i>Website</a>
+                <a href="{{ url_for('logout') }}" class="btn-header btn-logout"><i class="fas fa-right-from-bracket me-1"></i>Logout</a>
+            </div>
+        </div>
+    </header>
+
+    <main class="page-wrap">
+
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+                        {{ message }}
+                        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                    </div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
+        <!-- ===== Stat Cards ===== -->
+        <div class="row g-3 mb-4">
+            <div class="col-6 col-lg-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background:#fef5e3;color:#d69e2e;"><i class="fas fa-inbox"></i></div>
                     <div>
-                        <h5 class="fw-bold mb-1" style="color:var(--primary-navy);"><i class="fas fa-inbox me-2 text-warning"></i>Unanswered Questions</h5>
-                        <small class="text-muted">Questions submitted by users that were not found in the database. Answer them to publish into the Q&amp;A database.</small>
+                        <div class="num">{{ unanswered|length }}</div>
+                        <div class="lbl">Pending Questions</div>
                     </div>
-                    <span class="badge bg-warning text-dark fs-6">{{ unanswered|length }} pending</span>
                 </div>
-                <div class="section-body">
-                    {% if unanswered %}
-                        {% for uq in unanswered %}
-                            <div class="uq-item">
-                                <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
-                                    <div class="flex-grow-1">
-                                        <h6 class="fw-bold mb-1">{{ uq.question }}</h6>
-                                        <div class="d-flex align-items-center gap-2 flex-wrap">
-                                            <span class="badge bg-secondary">{{ uq.topic_name or 'General / Unspecified' }}</span>
-                                            <small class="text-muted"><i class="far fa-clock me-1"></i>{{ uq.created_at }}</small>
-                                        </div>
-                                    </div>
-                                    <div class="d-flex gap-2">
-                                        <button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#answerModal{{ uq.id }}"><i class="fas fa-pen me-1"></i> Answer</button>
-                                        <form action="{{ url_for('admin_delete_unanswered', uq_id=uq.id) }}" method="POST" onsubmit="return confirm('Dismiss this question without answering?');">
-                                            <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-xmark me-1"></i> Dismiss</button>
-                                        </form>
+            </div>
+            <div class="col-6 col-lg-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background:#e8f0fe;color:#1f4068;"><i class="fas fa-tags"></i></div>
+                    <div>
+                        <div class="num">{{ topics|length }}</div>
+                        <div class="lbl">Topics</div>
+                    </div>
+                </div>
+            </div>
+            <div class="col-6 col-lg-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background:#e6f7f1;color:#1e8e6a;"><i class="fas fa-file-lines"></i></div>
+                    <div>
+                        <div class="num">{{ documents|length }}</div>
+                        <div class="lbl">Documents</div>
+                    </div>
+                </div>
+            </div>
+            <div class="col-6 col-lg-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background:#f3e8fd;color:#7d3cba;"><i class="fas fa-database"></i></div>
+                    <div>
+                        <div class="num">{{ qa_list|length }}</div>
+                        <div class="lbl">Q&amp;A Entries</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ===== Unanswered Questions ===== -->
+        <section id="unanswered-section" class="panel section-anchor">
+            <div class="panel-head">
+                <div>
+                    <h2><i class="fas fa-inbox me-2" style="color:#d69e2e;"></i>Unanswered Questions</h2>
+                    <p class="sub">Questions submitted by users that were not found in the database. Answer them to publish into the Q&amp;A database.</p>
+                </div>
+                <span class="badge bg-warning text-dark fs-6">{{ unanswered|length }} pending</span>
+            </div>
+            <div class="panel-body">
+                {% if unanswered %}
+                    {% for uq in unanswered %}
+                        <div class="uq-item">
+                            <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
+                                <div class="flex-grow-1">
+                                    <h6 class="fw-bold mb-1">{{ uq.question }}</h6>
+                                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                                        <span class="badge bg-secondary">{{ uq.topic_name or 'General / Unspecified' }}</span>
+                                        <small class="text-muted"><i class="far fa-clock me-1"></i>{{ uq.created_at }}</small>
                                     </div>
                                 </div>
+                                <div class="d-flex gap-2">
+                                    <button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#answerModal{{ uq.id }}"><i class="fas fa-pen me-1"></i> Answer</button>
+                                    <form action="{{ url_for('admin_delete_unanswered', uq_id=uq.id) }}" method="POST" onsubmit="return confirm('Dismiss this question without answering?');">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-xmark me-1"></i> Dismiss</button>
+                                    </form>
+                                </div>
                             </div>
-                        {% endfor %}
-                    {% else %}
-                        <div class="empty-state">
-                            <i class="fas fa-check-circle d-block text-success"></i>
-                            <p class="mb-0">All caught up! No pending unanswered questions.</p>
                         </div>
-                    {% endif %}
-                </div>
+                    {% endfor %}
+                {% else %}
+                    <div class="empty-state">
+                        <i class="fas fa-check-circle d-block text-success"></i>
+                        <p class="mb-0">All caught up! No pending unanswered questions.</p>
+                    </div>
+                {% endif %}
             </div>
+        </section>
 
-            <!-- ===== Topics ===== -->
-            <div id="topics-section" class="section-card section-anchor">
-                <div class="section-header">
-                    <div>
-                        <h5 class="fw-bold mb-1" style="color:var(--primary-navy);"><i class="fas fa-tags me-2" style="color:var(--accent-blue);"></i>Topics</h5>
-                        <small class="text-muted">Manage the topic options users can select when searching on the main page.</small>
-                    </div>
-                </div>
-                <div class="section-body">
-                    <form action="{{ url_for('admin_add_topic') }}" method="POST" class="row g-2 mb-4">
-                        <div class="col-md-8 col-12">
-                            <input type="text" name="topic_name" class="form-control" placeholder="New topic name (e.g. Tattva, Pramana)" required>
-                        </div>
-                        <div class="col-md-4 col-12">
-                            <button type="submit" class="btn btn-success w-100"><i class="fas fa-plus me-1"></i> Add Topic</button>
-                        </div>
-                    </form>
-                    <div class="d-flex flex-wrap gap-2">
-                        {% for t in topics %}
-                            <span class="topic-chip">
-                                {{ t.name }}
-                                <form action="{{ url_for('admin_delete_topic', topic_id=t.id) }}" method="POST" onsubmit="return confirm('Delete topic \'{{ t.name }}\'?');">
-                                    <button type="submit" class="btn-chip-delete" title="Delete topic"><i class="fas fa-xmark"></i></button>
-                                </form>
-                            </span>
-                        {% else %}
-                            <span class="text-muted fst-italic">No topics yet.</span>
-                        {% endfor %}
-                    </div>
+        <!-- ===== Topics ===== -->
+        <section id="topics-section" class="panel section-anchor">
+            <div class="panel-head">
+                <div>
+                    <h2><i class="fas fa-tags me-2" style="color:var(--accent-blue);"></i>Topics</h2>
+                    <p class="sub">Manage the topic options users can select when searching on the main page.</p>
                 </div>
             </div>
-            <!-- ===== Documents ===== -->
-            <div id="documents-section" class="section-card section-anchor">
-                <div class="section-header">
-                    <div>
-                        <h5 class="fw-bold mb-1" style="color:var(--primary-navy);"><i class="fas fa-file-arrow-up me-2" style="color:var(--accent-blue);"></i>Knowledge Base Documents</h5>
-                        <small class="text-muted">Upload documents used by the AI answer generator and search system.</small>
+            <div class="panel-body">
+                <form action="{{ url_for('admin_add_topic') }}" method="POST" class="row g-2 mb-4">
+                    <div class="col-md-8 col-12">
+                        <input type="text" name="topic_name" class="form-control" placeholder="New topic name (e.g. Tattva, Pramana)" required>
                     </div>
+                    <div class="col-md-4 col-12">
+                        <button type="submit" class="btn btn-success w-100"><i class="fas fa-plus me-1"></i> Add Topic</button>
+                    </div>
+                </form>
+                <div class="d-flex flex-wrap gap-2">
+                    {% for t in topics %}
+                        <span class="topic-chip">
+                            {{ t.name }}
+                            <form action="{{ url_for('admin_delete_topic', topic_id=t.id) }}" method="POST" onsubmit="return confirm('Delete topic \'{{ t.name }}\'?');">
+                                <button type="submit" class="btn-chip-delete" title="Delete topic"><i class="fas fa-xmark"></i></button>
+                            </form>
+                        </span>
+                    {% else %}
+                        <span class="text-muted fst-italic">No topics yet.</span>
+                    {% endfor %}
                 </div>
-                <div class="section-body">
-                    <form action="{{ url_for('admin_upload_document') }}" method="POST" enctype="multipart/form-data" class="row g-2 mb-4">
-                        <div class="col-md-8 col-12">
-                            <input type="file" name="document" class="form-control" required accept=".txt,.pdf,.doc,.docx">
-                        </div>
-                        <div class="col-md-4 col-12">
-                            <button type="submit" class="btn btn-primary w-100"><i class="fas fa-upload me-1"></i> Upload</button>
-                        </div>
-                    </form>
-                    {% if documents %}
-                        <div class="table-responsive">
-                            <table class="table table-hover align-middle mb-0">
-                                <thead class="table-light">
+            </div>
+        </section>
+
+        <!-- ===== Documents ===== -->
+        <section id="documents-section" class="panel section-anchor">
+            <div class="panel-head">
+                <div>
+                    <h2><i class="fas fa-file-arrow-up me-2" style="color:var(--accent-blue);"></i>Knowledge Base Documents</h2>
+                    <p class="sub">Upload documents used by the AI answer generator and search system.</p>
+                </div>
+            </div>
+            <div class="panel-body">
+                <form action="{{ url_for('admin_upload_document') }}" method="POST" enctype="multipart/form-data" class="row g-2 mb-4">
+                    <div class="col-md-8 col-12">
+                        <input type="file" name="document" class="form-control" required accept=".txt,.pdf,.doc,.docx">
+                    </div>
+                    <div class="col-md-4 col-12">
+                        <button type="submit" class="btn btn-primary w-100"><i class="fas fa-upload me-1"></i> Upload</button>
+                    </div>
+                </form>
+                {% if documents %}
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>Filename</th>
+                                    <th>Uploaded At</th>
+                                    <th class="text-end">Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for d in documents %}
                                     <tr>
-                                        <th>Filename</th>
-                                        <th>Uploaded At</th>
-                                        <th class="text-end">Action</th>
+                                        <td><i class="fas fa-file-lines text-secondary me-2"></i>{{ d.filename }}</td>
+                                        <td><small class="text-muted">{{ d.uploaded_at }}</small></td>
+                                        <td class="text-end">
+                                            <form action="{{ url_for('admin_delete_document', doc_id=d.id) }}" method="POST" onsubmit="return confirm('Delete document \'{{ d.filename }}\'?');">
+                                                <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-trash me-1"></i>Delete</button>
+                                            </form>
+                                        </td>
                                     </tr>
-                                </thead>
-                                <tbody>
-                                    {% for d in documents %}
-                                        <tr>
-                                            <td><i class="fas fa-file-lines text-secondary me-2"></i>{{ d.filename }}</td>
-                                            <td><small class="text-muted">{{ d.uploaded_at }}</small></td>
-                                            <td class="text-end">
-                                                <form action="{{ url_for('admin_delete_document', doc_id=d.id) }}" method="POST" onsubmit="return confirm('Delete document \'{{ d.filename }}\'?');">
-                                                    <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-trash me-1"></i>Delete</button>
-                                                </form>
-                                            </td>
-                                        </tr>
-                                    {% endfor %}
-                                </tbody>
-                            </table>
-                        </div>
-                    {% else %}
-                        <div class="empty-state">
-                            <i class="fas fa-folder-open d-block"></i>
-                            <p class="mb-0">No documents uploaded yet.</p>
-                        </div>
-                    {% endif %}
-                </div>
-            </div>
-            <!-- ===== Q&A Database ===== -->
-            <div id="qa-section" class="section-card section-anchor">
-                <div class="section-header">
-                    <div>
-                        <h5 class="fw-bold mb-1" style="color:var(--primary-navy);"><i class="fas fa-database me-2" style="color:var(--accent-blue);"></i>Q&amp;A Database</h5>
-                        <small class="text-muted">Add, review, edit or remove question &amp; answer entries shown on the website.</small>
+                                {% endfor %}
+                            </tbody>
+                        </table>
                     </div>
-                    <button class="btn btn-success" data-bs-toggle="modal" data-bs-target="#addQAModal"><i class="fas fa-plus me-1"></i> Add Q&amp;A</button>
+                {% else %}
+                    <div class="empty-state">
+                        <i class="fas fa-folder-open d-block"></i>
+                        <p class="mb-0">No documents uploaded yet.</p>
+                    </div>
+                {% endif %}
+            </div>
+        </section>
+
+        <!-- ===== Q&A Database ===== -->
+        <section id="qa-section" class="panel section-anchor">
+            <div class="panel-head">
+                <div>
+                    <h2><i class="fas fa-database me-2" style="color:var(--accent-blue);"></i>Q&amp;A Database</h2>
+                    <p class="sub">Add, review, edit or remove question &amp; answer entries shown on the website.</p>
                 </div>
-                <div class="section-body">
-                    {% if qa_list %}
-                        <div class="table-responsive">
-                            <table class="table table-hover align-middle mb-0">
-                                <thead class="table-light">
+                <button class="btn btn-success" data-bs-toggle="modal" data-bs-target="#addQAModal"><i class="fas fa-plus me-1"></i> Add Q&amp;A</button>
+            </div>
+            <div class="panel-body">
+                {% if qa_list %}
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead class="table-light">
+                                <tr>
+                                    <th style="width:18%;">Topic</th>
+                                    <th style="width:30%;">Question</th>
+                                    <th>Answer Preview</th>
+                                    <th class="text-end" style="width:120px;">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for qa in qa_list %}
                                     <tr>
-                                        <th style="width:18%;">Topic</th>
-                                        <th style="width:30%;">Question</th>
-                                        <th>Answer Preview</th>
-                                        <th class="text-end" style="width:120px;">Actions</th>
+                                        <td><span class="badge bg-primary">{{ qa.topic_name or '—' }}</span></td>
+                                        <td class="fw-bold">{{ qa.question }}</td>
+                                        <td class="text-muted small">{{ qa.answer[:80] }}{{ '...' if qa.answer|length > 80 else '' }}</td>
+                                        <td class="text-end">
+                                            <button class="btn btn-sm btn-outline-primary me-1" data-bs-toggle="modal" data-bs-target="#editQAModal{{ qa.id }}" title="Edit"><i class="fas fa-pen"></i></button>
+                                            <form action="{{ url_for('admin_delete_qa', qa_id=qa.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete this Q&A entry?');">
+                                                <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete"><i class="fas fa-trash"></i></button>
+                                            </form>
+                                        </td>
                                     </tr>
-                                </thead>
-                                <tbody>
-                                    {% for qa in qa_list %}
-                                        <tr>
-                                            <td><span class="badge bg-primary">{{ qa.topic_name or '—' }}</span></td>
-                                            <td class="fw-bold">{{ qa.question }}</td>
-                                            <td class="text-muted small">{{ qa.answer[:80] }}{{ '...' if qa.answer|length > 80 else '' }}</td>
-                                            <td class="text-end">
-                                                <button class="btn btn-sm btn-outline-primary me-1" data-bs-toggle="modal" data-bs-target="#editQAModal{{ qa.id }}" title="Edit"><i class="fas fa-pen"></i></button>
-                                                <form action="{{ url_for('admin_delete_qa', qa_id=qa.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete this Q&A entry?');">
-                                                    <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete"><i class="fas fa-trash"></i></button>
-                                                </form>
-                                            </td>
-                                        </tr>
-                                    {% endfor %}
-                                </tbody>
-                            </table>
-                        </div>
-                    {% else %}
-                        <div class="empty-state">
-                            <i class="fas fa-database d-block"></i>
-                            <p class="mb-0">No Q&amp;A entries in the database yet.</p>
-                        </div>
-                    {% endif %}
-                </div>
-            </div>
-            <!-- ===== Settings ===== -->
-            <div id="settings-section" class="section-card section-anchor">
-                <div class="section-header">
-                    <div>
-                        <h5 class="fw-bold mb-1" style="color:var(--primary-navy);"><i class="fas fa-sliders me-2" style="color:var(--accent-blue);"></i>Website Settings</h5>
-                        <small class="text-muted">Update the website name and tagline displayed on the main page.</small>
+                                {% endfor %}
+                            </tbody>
+                        </table>
                     </div>
-                </div>
-                <div class="section-body">
-                    <form action="{{ url_for('admin_update_settings') }}" method="POST" class="row g-3">
-                        <div class="col-md-6">
-                            <label class="form-label fw-semibold">Website Name</label>
-                            <input type="text" name="website_name" class="form-control" value="{{ settings.website_name }}" required>
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label fw-semibold">Tagline</label>
-                            <input type="text" name="tagline" class="form-control" value="{{ settings.tagline }}" required>
-                        </div>
-                        <div class="col-12">
-                            <button type="submit" class="btn btn-primary"><i class="fas fa-floppy-disk me-1"></i> Save Settings</button>
-                        </div>
-                    </form>
-                </div>
-            </div>
-
-            <!-- ===== Security ===== -->
-            <div id="security-section" class="section-card section-anchor">
-                <div class="section-header">
-                    <div>
-                        <h5 class="fw-bold mb-1" style="color:var(--primary-navy);"><i class="fas fa-key me-2" style="color:var(--accent-blue);"></i>Change Password</h5>
-                        <small class="text-muted">Update your admin credentials (minimum 6 characters).</small>
+                {% else %}
+                    <div class="empty-state">
+                        <i class="fas fa-database d-block"></i>
+                        <p class="mb-0">No Q&amp;A entries in the database yet.</p>
                     </div>
-                </div>
-                <div class="section-body">
-                    <form action="{{ url_for('admin_change_password') }}" method="POST" class="row g-3">
-                        <div class="col-md-4">
-                            <label class="form-label fw-semibold">Current Password</label>
-                            <input type="password" name="current_password" class="form-control" required>
-                        </div>
-                        <div class="col-md-4">
-                            <label class="form-label fw-semibold">New Password</label>
-                            <input type="password" name="new_password" class="form-control" required minlength="6">
-                        </div>
-                        <div class="col-md-4 d-flex align-items-end">
-                            <button type="submit" class="btn btn-warning text-dark fw-semibold w-100"><i class="fas fa-lock me-1"></i> Update Password</button>
-                        </div>
-                    </form>
+                {% endif %}
+            </div>
+        </section>
+
+        <!-- ===== Website Settings ===== -->
+        <section id="settings-section" class="panel section-anchor">
+            <div class="panel-head">
+                <div>
+                    <h2><i class="fas fa-sliders me-2" style="color:var(--accent-blue);"></i>Website Settings</h2>
+                    <p class="sub">Update the website name and tagline displayed on the main page.</p>
                 </div>
             </div>
+            <div class="panel-body">
+                <form action="{{ url_for('admin_update_settings') }}" method="POST" class="row g-3">
+                    <div class="col-md-6">
+                        <label class="form-label fw-semibold">Website Name</label>
+                        <input type="text" name="website_name" class="form-control" value="{{ settings.website_name }}" required>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label fw-semibold">Tagline</label>
+                        <input type="text" name="tagline" class="form-control" value="{{ settings.tagline }}" required>
+                    </div>
+                    <div class="col-12">
+                        <button type="submit" class="btn btn-primary"><i class="fas fa-floppy-disk me-1"></i> Save Settings</button>
+                    </div>
+                </form>
+            </div>
+        </section>
 
-        </div>
-    </div>
+        <!-- ===== Change Password ===== -->
+        <section id="security-section" class="panel section-anchor">
+            <div class="panel-head">
+                <div>
+                    <h2><i class="fas fa-key me-2" style="color:var(--accent-blue);"></i>Change Password</h2>
+                    <p class="sub">Update your admin credentials (minimum 6 characters).</p>
+                </div>
+            </div>
+            <div class="panel-body">
+                <form action="{{ url_for('admin_change_password') }}" method="POST" class="row g-3">
+                    <div class="col-md-4">
+                        <label class="form-label fw-semibold">Current Password</label>
+                        <input type="password" name="current_password" class="form-control" required>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label fw-semibold">New Password</label>
+                        <input type="password" name="new_password" class="form-control" required minlength="6">
+                    </div>
+                    <div class="col-md-4 d-flex align-items-end">
+                        <button type="submit" class="btn btn-warning text-dark fw-semibold w-100"><i class="fas fa-lock me-1"></i> Update Password</button>
+                    </div>
+                </form>
+            </div>
+        </section>
+
+    </main>
+
     <!-- ===== Add Q&A Modal ===== -->
     <div class="modal fade" id="addQAModal" tabindex="-1" aria-hidden="true">
         <div class="modal-dialog modal-lg modal-dialog-scrollable">
@@ -506,6 +517,7 @@
             </div>
         </div>
     </div>
+
     <!-- ===== Answer Unanswered Modals ===== -->
     {% for uq in unanswered %}
         <div class="modal fade" id="answerModal{{ uq.id }}" tabindex="-1" aria-hidden="true">
@@ -583,17 +595,20 @@
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script>
-        // Highlight the sidebar link of the section currently in view
+        // Highlight the header nav link of the section currently in view.
         (function () {
-            const links = document.querySelectorAll('.sidebar-link');
-            const sections = Array.from(links).map(l => document.querySelector(l.getAttribute('href'))).filter(Boolean);
+            const links = Array.from(document.querySelectorAll('.header-nav a'));
+            const sections = links
+                .map(l => document.querySelector(l.getAttribute('href')))
+                .filter(Boolean);
             function setActive() {
                 let current = sections[0];
-                const offset = 120;
                 for (const s of sections) {
-                    if (s.getBoundingClientRect().top <= offset) current = s;
+                    if (s.getBoundingClientRect().top <= 120) current = s;
                 }
-                links.forEach(l => l.classList.toggle('active', current && l.getAttribute('href') === '#' + current.id));
+                links.forEach(l =>
+                    l.classList.toggle('active', !!current && l.getAttribute('href') === '#' + current.id)
+                );
             }
             window.addEventListener('scroll', setActive, { passive: true });
             setActive();
