@@ -414,7 +414,7 @@
             <div class="panel-head">
                 <div>
                     <h2><i class="fas fa-file-arrow-up me-2" style="color:var(--accent-blue);"></i>Knowledge Base Documents</h2>
-                    <p class="sub">Upload documents and audio/video used by the FAQ generator, search system and AI answers. Answers are always verbatim quotes of the source.</p>
+                    <p class="sub">Upload documents and audio/video used by the FAQ generator, search system and AI answers. Reading, FAQ generation and indexing run in the <strong>background</strong> &mdash; watch the Processing Status column (answers are always verbatim quotes of the source).</p>
                 </div>
             </div>
             <div class="panel-body">
@@ -422,6 +422,8 @@
                     <div class="fw-semibold mb-1"><i class="fas fa-circle-info me-1"></i>What this version accepts</div>
                     <ul class="mb-1 ps-3">
                         <li><strong>Text documents:</strong> .txt, .pdf, .doc, .docx (digital text; scanned image PDFs without a text layer cannot be read).</li>
+                        <li><strong>PDFs with undecodable text layers</strong> (older Kannada/Devanagari books printed with legacy fonts) are read <em>visually</em> by the AI (OCR) in the background &mdash; this can take a while for big books. The status column shows progress and an <strong>estimated remaining time</strong>; <i class="fas fa-stop"></i> <strong>Cancel</strong> stops it at any point and the <i class="fas fa-rotate"></i> Reprocess button resumes it &mdash; already-read page batches are cached, so no AI work is ever repeated.</li>
+                        <li><strong>Readability check:</strong> if the AI cannot fully decipher a document (illegible pages, unsupported scripts, corrupted text), processing <strong>pauses with a warning</strong> so you can decide whether to <strong>Continue</strong> anyway or <strong>Cancel</strong>.</li>
                         <li><strong>Audio / video:</strong> .mp3, .wav, .m4a, .mp4, .mpeg, .mpga, .webm &mdash; transcribed via Google Gemini, up to 2&nbsp;GB. Files &le; 14&nbsp;MB are transcribed instantly; larger lectures are uploaded to Gemini for processing (may take a few minutes &mdash; keep this page open). (.mov/.avi/.mkv are not accepted; re-encode to .mp4/.mp3 first.)</li>
                         <li><strong>Interpretable languages:</strong> {{ supported_languages|join(', ') }}. Other scripts can be stored but will NOT be interpreted &mdash; you will be warned.</li>
                         <li><strong>Content policy:</strong> offensive, hateful or malicious content is automatically rejected.</li>
@@ -451,17 +453,58 @@
                                     <th>Filename</th>
                                     <th>Detected Language</th>
                                     <th>Uploaded At</th>
+                                    <th style="width:30%;">Processing Status</th>
                                     <th class="text-end">Action</th>
                                 </tr>
                             </thead>
                             <tbody>
                                 {% for d in documents %}
+                                    {% set job = jobs.get(d.id) %}
                                     <tr>
                                         <td><i class="fas fa-file-lines text-secondary me-2"></i>{{ d.filename }}</td>
                                         <td><span class="badge bg-secondary">{{ d.language or 'Unknown' }}</span></td>
                                         <td><small class="text-muted">{{ d.uploaded_at }}</small></td>
+                                        <td class="doc-status" data-doc-id="{{ d.id }}">
+                                            {% if job and job.status in ('queued', 'processing') %}
+                                                <span class="badge bg-primary"><i class="fas fa-spinner fa-spin me-1"></i>{{ stage_labels.get(job.stage, job.stage or 'Working') }}</span>
+                                                <small class="d-block text-muted js-progress">{% if job.total_units %}{{ job.done_units }}/{{ job.total_units }} &mdash; {% endif %}{{ job.message or '' }}{% if job.eta_text %} (~{{ job.eta_text }} left){% endif %}</small>
+                                            {% elif job and job.status == 'needs_review' %}
+                                                <span class="badge bg-warning text-dark"><i class="fas fa-triangle-exclamation me-1"></i>Review needed</span>
+                                                <small class="d-block text-danger fw-semibold">{{ job.message }}</small>
+                                            {% elif job and job.status == 'ready' %}
+                                                <span class="badge bg-success"><i class="fas fa-check me-1"></i>Processed</span>
+                                                <small class="d-block text-muted">{{ job.message[:160] }}{{ '…' if job.message and job.message|length > 160 else '' }}</small>
+                                            {% elif job and job.status in ('failed', 'rejected') %}
+                                                <span class="badge bg-danger">{{ job.status|capitalize }}</span>
+                                                <small class="d-block text-muted">{{ job.message[:160] }}{{ '…' if job.message and job.message|length > 160 else '' }}</small>
+                                            {% elif job and job.status == 'cancelled' %}
+                                                <span class="badge bg-secondary"><i class="fas fa-ban me-1"></i>Cancelled</span>
+                                                <small class="d-block text-muted">{{ job.message or '' }}</small>
+                                            {% elif job and job.status == 'interrupted' %}
+                                                <span class="badge bg-warning text-dark">Interrupted</span>
+                                                <small class="d-block text-muted">{{ job.message or '' }}</small>
+                                            {% else %}
+                                                <span class="text-muted small">&mdash;</span>
+                                            {% endif %}
+                                        </td>
                                         <td class="text-end">
-                                            <form action="{{ url_for('admin_delete_document', doc_id=d.id) }}" method="POST" onsubmit="return confirm('Delete document \'{{ d.filename }}\'?');">
+                                            {% if job and job.status == 'needs_review' %}
+                                            <form action="{{ url_for('admin_continue_document', doc_id=d.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Process this document DESPITE the readability warning? FAQs will be generated from partially unreadable content.');">
+                                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                <button type="submit" class="btn btn-sm btn-warning me-1" title="Continue processing despite the readability warning"><i class="fas fa-play me-1"></i>Continue</button>
+                                            </form>
+                                            {% endif %}
+                                            {% if job and job.status in ('queued', 'processing', 'needs_review') %}
+                                            <form action="{{ url_for('admin_cancel_document', doc_id=d.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Stop processing this document? Everything read so far is kept — Reprocess resumes where it stopped.');">
+                                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                <button type="submit" class="btn btn-sm btn-outline-danger me-1" title="Cancel / stop processing"><i class="fas fa-stop"></i></button>
+                                            </form>
+                                            {% endif %}
+                                            <form action="{{ url_for('admin_reprocess_document', doc_id=d.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Resume/re-run processing for this document? Already-completed chunks are skipped.');">
+                                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                <button type="submit" class="btn btn-sm btn-outline-secondary me-1" title="Reprocess (resume reading / FAQ generation)"><i class="fas fa-rotate"></i></button>
+                                            </form>
+                                            <form action="{{ url_for('admin_delete_document', doc_id=d.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete document \'{{ d.filename }}\'?');">
                                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                                 <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-trash me-1"></i>Delete</button>
                                             </form>
@@ -789,9 +832,33 @@
                 var btn = form.querySelector('button[type="submit"]');
                 if (btn) {
                     btn.disabled = true;
-                    btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i> Processing… (large files may take a few minutes)';
+                    btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i> Uploading… (processing continues in the background)';
                 }
             });
+        })();
+
+        // Keep the Processing Status column fresh while background jobs run,
+        // and reload once they all finish (so FAQs / lists update).
+        (function () {
+            if (!{{ 'true' if has_active_jobs else 'false' }}) return;
+            setInterval(function () {
+                fetch('{{ url_for('admin_processing_status') }}')
+                    .then(function (r) { return r.json(); })
+                    .then(function (jobs) {
+                        var anyActive = false;
+                        jobs.forEach(function (j) {
+                            var active = (j.status === 'queued' || j.status === 'processing');
+                            if (active) anyActive = true;
+                            var cell = document.querySelector('.doc-status[data-doc-id="' + j.doc_id + '"] .js-progress');
+                            if (cell && active) {
+                                cell.textContent = (j.total ? (j.done + '/' + j.total + ' — ') : '') +
+                                    (j.message || '') + (j.eta_text ? ' (~' + j.eta_text + ' left)' : '');
+                            }
+                        });
+                        if (!anyActive) location.reload();
+                    })
+                    .catch(function () {});
+            }, 5000);
         })();
     </script>
 </body>

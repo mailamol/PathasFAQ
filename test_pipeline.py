@@ -20,11 +20,14 @@ print('1. LOGIN OK')
 conn = m.get_db_connection()
 qa_cols = [x['name'] for x in conn.execute('PRAGMA table_info(qa_database)').fetchall()]
 doc_cols = [x['name'] for x in conn.execute('PRAGMA table_info(documents)').fetchall()]
+job_cols = [x['name'] for x in conn.execute('PRAGMA table_info(processing_jobs)').fetchall()]
 tables = [x['name'] for x in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
 conn.close()
 assert {'review_status', 'verbatim_quote', 'generated', 'source_doc_id'} <= set(qa_cols), qa_cols
 assert 'language' in doc_cols, doc_cols
+assert 'force_continue' in job_cols, job_cols
 assert {'qa_embeddings', 'chunk_embeddings'} <= set(tables), tables
+assert {'processing_jobs', 'processing_progress'} <= set(tables), tables
 print('2. MIGRATIONS OK')
 
 # --- 2. Unit checks ---
@@ -37,10 +40,43 @@ chunks = m.chunk_text('line one\nline two\n' * 60)
 assert chunks and max(len(c) for c in chunks) <= 4000
 assert m.parse_json_array('```json\n[{"a": 1}]\n```') == [{'a': 1}]
 assert m.normalize_for_verbatim_check('a  b\n c') == 'a b c'
-print('3. UNIT CHECKS OK (detection, moderation, chunking, json, verbatim)')
+# Garbled (mis-decoded legacy-font) text detection used for the OCR fallback
+garbled_sample = ('{\\"Ä\\"X\\"R\\"X`pT"qZ^"O"o BpøSP"X"p"p - 38\ndrX"QpS"SQO"rP"êW"Bp\\"OT"pQpE"pY"ê{\\"Z{E"O"# ' * 25)
+assert m.is_probably_garbled(garbled_sample), 'garbled legacy-font extract not detected'
+assert not m.is_probably_garbled('ಜ್ಞಾನವು ಮೋಕ್ಷದ ಮಾರ್ಗವಾಗಿದೆ. ಭಗವಂತನು ಸರ್ವಜ್ಞನು. ' * 40)
+assert not m.is_probably_garbled('The quick brown fox jumps over the lazy dog. ' * 200)
+assert not m.is_probably_garbled('Le naïve résumé français est très récent à l’ère du développement. ' * 100)
+# Sanskrit labeling: Devanagari with classical markers upgrades the combined label
+sanskrit_text = '॥ इति ॥\n' + ('इति उवाच श्लोक नमः इदम् अस्मिन् ' * 10) + '\n॥ इति ॥'
+assert m.detect_languages(sanskrit_text)[0] == 'Sanskrit', m.detect_languages(sanskrit_text)
+assert m.is_supported_language('Sanskrit')
+# Stray Latin letters inside an Indic book must NOT mislabel it as English / Latin
+mixed = ('ಜ್ಞಾನವು ಮೋಕ್ಷದ ಮಾರ್ಗವಾಗಿದೆ. ' * 50) + ('x' * 25)
+assert 'English / Latin' not in m.detect_languages(mixed), m.detect_languages(mixed)
+assert 'English / Latin' in m.detect_languages('The quick brown fox jumps over the lazy dog. ' * 10)
+# Readability assessment drives the "continue or cancel?" warning gate
+report = m.assess_text_readability('ಜ್ಞಾನವು ಮೋಕ್ಷದ ಮಾರ್ಗವಾಗಿದೆ. ' * 500)
+assert not report['concerns'] and report['readable_ratio'] == 1.0, report
+report = m.assess_text_readability('Le naïve résumé français est très récent. ' * 100)
+assert not report['concerns'], report
+report = m.assess_text_readability('这是中文测试文本内容用于检测不受支持的书写系统。' * 200)
+assert report['concerns'] and report['unreadable_ratio'] > 0.05, report
+report = m.assess_text_readability('A readable page.\n[ILLEGIBLE]\nAnother page.')
+assert report['illegible_pages'] == 1 and report['concerns'], report
+assert m.assess_text_readability(garbled_sample)['concerns']
+# Remaining-time (ETA) formatting for the dashboard
+assert m.format_eta(None) == ''
+assert m.format_eta(45) == 'about 45s'
+assert m.format_eta(125) == 'about 2m 05s'
+assert m.format_eta(3600) == 'about 1h'
+assert m.format_eta(7540) == 'about 2h 05m'
+print('3. UNIT CHECKS OK (detection, sanskrit, moderation, chunking, json, verbatim, garbled-text, readability, eta)')
 
 # --- 3. Upload clean Kannada text (no API key -> stored, warnings, no FAQs) ---
 kannada_text = 'ಜ್ಞಾನವು ಮೋಕ್ಷದ ಮಾರ್ಗವಾಗಿದೆ. ಭಗವಂತನು ಸರ್ವಜ್ಞನು. ಜೀವಾತ್ಮ ಅನಾದಿ ಮತ್ತು ಅನಂತ.'
+conn = m.get_db_connection()
+qa_before = conn.execute('SELECT COUNT(*) c FROM qa_database').fetchone()['c']
+conn.close()
 r = client.post('/admin/document/upload',
                 data={'document': (io.BytesIO(kannada_text.encode('utf-8')), 'kannada_text.txt'),
                       'topic_id': '1'},
@@ -49,10 +85,12 @@ assert r.status_code == 200
 conn = m.get_db_connection()
 doc = conn.execute('SELECT * FROM documents ORDER BY id DESC LIMIT 1').fetchone()
 assert doc and doc['language'] == 'Kannada'
-assert conn.execute('SELECT COUNT(*) c FROM qa_database').fetchone()['c'] == 0, 'FAQs must not be generated without API key'
+job = m.wait_for_processing(doc['id'], timeout=30)
+assert job and job['status'] == 'ready', f'background job did not finish: {dict(job) if job else None}'
+assert conn.execute('SELECT COUNT(*) c FROM qa_database').fetchone()['c'] == qa_before, 'FAQs must not be generated without API key'
 conn.close()
 assert 'GEMINI_API_KEY is not configured'.encode() in r.data
-print('4. KANNADA UPLOAD OK (stored, language detected, no-key warning shown)')
+print('4. KANNADA UPLOAD OK (stored, language detected, background job ready, no-key warning shown)')
 
 # --- 4. Upload offensive text -> rejected, file removed ---
 r = client.post('/admin/document/upload',
@@ -123,6 +161,9 @@ print('10. PAGES RENDER OK')
 
 # --- cleanup test artifacts ---
 conn = m.get_db_connection()
+conn.execute("DELETE FROM processing_progress WHERE doc_id IN (SELECT id FROM documents WHERE filename IN ('kannada_text.txt','chinese.txt'))")
+conn.execute("DELETE FROM processing_jobs WHERE doc_id IN (SELECT id FROM documents WHERE filename IN ('kannada_text.txt','chinese.txt'))")
+conn.execute("DELETE FROM chunk_embeddings WHERE doc_id IN (SELECT id FROM documents WHERE filename IN ('kannada_text.txt','chinese.txt'))")
 conn.execute("DELETE FROM documents WHERE filename IN ('kannada_text.txt','chinese.txt')")
 conn.execute("DELETE FROM qa_database WHERE question IN ('ಜ್ಞಾನವು ಏನು?','ಗೂಢ ಪ್ರಶ್ನೆ')")
 conn.commit()

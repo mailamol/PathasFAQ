@@ -10,7 +10,7 @@ import app as m
 KANNADA_SOURCE = 'ಜ್ಞಾನವು ಮೋಕ್ಷದ ಮಾರ್ಗವಾಗಿದೆ. ಭಗವಂತನು ಸರ್ವಜ್ಞನು. ಜೀವಾತ್ಮ ಅನಾದಿ ಮತ್ತು ಅನಂತ.'
 
 
-def fake_generate(user_prompt, system_prompt, max_output_tokens=8192, timeout=180):
+def fake_generate(user_prompt, system_prompt, max_output_tokens=8192, timeout=180, max_retries=1):
     if 'safety classifier' in system_prompt:
         return 'NO'
     if 'text analyst' in system_prompt:
@@ -23,7 +23,7 @@ def fake_generate(user_prompt, system_prompt, max_output_tokens=8192, timeout=18
     return 'ಆರಂಭಿಕ ಉಲ್ಲೇಖ: ಜ್ಞಾನವು ಮೋಕ್ಷದ ಮಾರ್ಗವಾಗಿದೆ. (ಇದು ಮೂಲ ಪಠ್ಯದಿಂದ ಉಲ್ಲೇಖಿಸಲ್ಪಟ್ಟಿದೆ.)'
 
 
-def fake_embed(text):
+def fake_embed(text, max_retries=1):
     return [1.0, 0.0, 0.0]
 
 
@@ -34,22 +34,30 @@ m.app.config['WTF_CSRF_ENABLED'] = False
 client = m.app.test_client()
 client.post('/login', data={'username': 'admin', 'password': 'admin123'})
 
-# --- 1. Upload -> verbatim FAQ generation with enforcement ---
+# --- 1. Upload -> background pipeline -> verbatim FAQ generation with enforcement ---
 r = client.post('/admin/document/upload',
                 data={'document': (io.BytesIO(KANNADA_SOURCE.encode('utf-8')), 'mock_kannada.txt'),
                       'topic_id': '1'},
                 content_type='multipart/form-data', follow_redirects=True)
 assert r.status_code == 200
 conn = m.get_db_connection()
-pending = conn.execute("SELECT * FROM qa_database WHERE review_status='pending'").fetchall()
-chunks = conn.execute('SELECT COUNT(*) c FROM chunk_embeddings').fetchone()['c']
+doc = conn.execute("SELECT * FROM documents WHERE filename='mock_kannada.txt'").fetchone()
+conn.close()
+assert doc, 'document row was not created by the upload'
+job = m.wait_for_processing(doc['id'], timeout=60)
+assert job and job['status'] == 'ready', f'background job did not finish: {dict(job) if job else None}'
+conn = m.get_db_connection()
+pending = conn.execute("SELECT * FROM qa_database WHERE review_status='pending' AND source_doc_id = ?",
+                       (doc['id'],)).fetchall()
+chunks = conn.execute('SELECT COUNT(*) c FROM chunk_embeddings WHERE doc_id = ?', (doc['id'],)).fetchone()['c']
 conn.close()
 assert len(pending) == 1, f'expected 1 verbatim FAQ (1 non-verbatim rejected), got {len(pending)}'
 assert pending[0]['question'] == 'ಮೋಕ್ಷದ ಮಾರ್ಗವು ಏನು?'
 assert m.normalize_for_verbatim_check(pending[0]['answer']) in m.normalize_for_verbatim_check(KANNADA_SOURCE)
 assert chunks == 1
-assert b'awaiting admin review' in r.data and b'REJECTED automatically' in r.data
-print('1. FAQ GENERATION + VERBATIM ENFORCEMENT OK (1 stored, 1 rejected, chunks embedded)')
+assert 'pending admin review' in (job['message'] or ''), job['message']
+assert 'rejected' in (job['message'] or '').lower(), job['message']
+print('1. FAQ GENERATION + VERBATIM ENFORCEMENT OK (1 stored, 1 rejected, chunks embedded, job ready)')
 
 # --- 2. User search: pending hidden -> RAG answer shown, queued for review ---
 r = client.get('/?q=' + 'ಮೋಕ್ಷವು ಹೇಗೆ ಸಿಗುತ್ತದೆ?')
@@ -72,6 +80,44 @@ assert 'ಮೋಕ್ಷದ ಮಾರ್ಗವಾಗಿದೆ'.encode() in r.data
 assert b'Source text (verbatim)' in r.data, 'verbatim quote not displayed'
 print('3. SEMANTIC SEARCH + VERBATIM DISPLAY OK')
 
+# --- 3b. Readability gate pauses unreadable content for an admin decision,
+#         and the Cancel / Continue routes work for running + paused jobs ---
+conn = m.get_db_connection()
+cur = conn.execute('INSERT INTO documents (filename, filepath, content, language) VALUES (?, ?, ?, ?)',
+                   ('mock_gate.txt', os.path.join(m.app.config['UPLOAD_FOLDER'], 'mock_gate_missing.pdf'),
+                    '这是中文测试文本内容用于检测不受支持的书写系统。' * 20, 'Unknown / unsupported script'))
+gate_id = cur.lastrowid
+conn.execute("INSERT INTO processing_jobs (doc_id, status, stage, message, topic_id) "
+             "VALUES (?, 'queued', 'reading', '', 1)", (gate_id,))
+conn.commit()
+conn.close()
+m.start_document_pipeline(gate_id, 1)
+job = m.wait_for_processing(gate_id, timeout=60)
+assert job and job['status'] == 'needs_review', f'gate did not pause job: {dict(job) if job else None}'
+assert 'Readability warning' in (job['message'] or ''), job['message']
+# Admin decides to continue anyway -> force_continue skips the gate and processes
+client.post(f'/admin/document/continue/{gate_id}', follow_redirects=True)
+job = m.wait_for_processing(gate_id, timeout=60)
+assert job and job['status'] == 'ready', f'continue did not finish: {dict(job) if job else None}'
+# Cancel route while a worker is "mid-run" -> the worker's cancel check sees it
+conn = m.get_db_connection()
+conn.execute("UPDATE processing_jobs SET status='processing', stage='visual_ocr' WHERE doc_id = ?", (gate_id,))
+conn.commit()
+conn.close()
+client.post(f'/admin/document/cancel/{gate_id}', follow_redirects=True)
+assert m._cancel_requested(gate_id) is True, 'cancel request not visible to the worker'
+# A job that is not running (e.g. interrupted) is cancelled outright
+conn = m.get_db_connection()
+conn.execute("UPDATE processing_jobs SET status='interrupted' WHERE doc_id = ?", (gate_id,))
+conn.commit()
+conn.close()
+client.post(f'/admin/document/cancel/{gate_id}', follow_redirects=True)
+conn = m.get_db_connection()
+row = conn.execute('SELECT status FROM processing_jobs WHERE doc_id = ?', (gate_id,)).fetchone()
+conn.close()
+assert row['status'] == 'cancelled', row['status']
+print('3b. READABILITY GATE + CANCEL/CONTINUE ROUTES OK')
+
 # --- 4. Large-file transcription via the Gemini Files API (mocked) ---
 m.MAX_INLINE_MEDIA_MB = 0  # force the Files API path for any file
 big_file = os.path.join(m.app.config['UPLOAD_FOLDER'], 'big_mock.mp4')
@@ -83,7 +129,7 @@ m.gemini_upload_file = lambda path, mime, timeout=1800: {'name': 'files/mock123'
 m.gemini_wait_for_file = lambda name, timeout_s=900: (waited.append(name), True)[1]
 m.gemini_delete_file = lambda name: deleted.append(name)
 captured = {}
-def fake_request(url, payload, timeout=180):
+def fake_request(url, payload, timeout=180, max_retries=1):
     captured['url'] = url
     captured['payload'] = payload
     return {'candidates': [{'content': {'parts': [{'text': 'ದೀರ್ಘ ಉಪನ್ಯಾಸದ ಪಠ್ಯಪಾಟು ಪೂರ್ಣಗೊಂಡಿದೆ. ಪರಿವರ್ತನೆ ಯಶಸ್ವಿಯಾಗಿದೆ.'}]}}]}
@@ -113,6 +159,12 @@ for name in ('big_mock.mp4', 'small_mock.mp3'):
     if os.path.exists(p):
         os.remove(p)
 conn = m.get_db_connection()
+conn.execute("DELETE FROM processing_progress WHERE doc_id IN (SELECT id FROM documents WHERE filename='mock_kannada.txt')")
+conn.execute("DELETE FROM processing_jobs WHERE doc_id IN (SELECT id FROM documents WHERE filename='mock_kannada.txt')")
+conn.execute("DELETE FROM qa_database WHERE source_doc_id IN (SELECT id FROM documents WHERE filename='mock_gate.txt')")
+conn.execute("DELETE FROM processing_progress WHERE doc_id IN (SELECT id FROM documents WHERE filename='mock_gate.txt')")
+conn.execute("DELETE FROM processing_jobs WHERE doc_id IN (SELECT id FROM documents WHERE filename='mock_gate.txt')")
+conn.execute("DELETE FROM documents WHERE filename='mock_gate.txt'")
 conn.execute("DELETE FROM documents WHERE filename='mock_kannada.txt'")
 conn.execute('DELETE FROM chunk_embeddings')
 conn.execute("DELETE FROM qa_database WHERE question IN ('ಮೋಕ್ಷದ ಮಾರ್ಗವು ಏನು?','ಬೇರೆ ಪ್ರಶ್ನೆ?')")
@@ -120,6 +172,8 @@ conn.execute("DELETE FROM qa_embeddings")
 conn.execute("DELETE FROM unanswered_questions WHERE question='ಮೋಕ್ಷವು ಹೇಗೆ ಸಿಗುತ್ತದೆ?'")
 conn.commit()
 conn.close()
+m._cancel_events.pop(gate_id, None)
+m._job_timing.pop(gate_id, None)
 p = os.path.join(m.app.config['UPLOAD_FOLDER'], 'mock_kannada.txt')
 if os.path.exists(p):
     os.remove(p)

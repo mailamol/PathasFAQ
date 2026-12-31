@@ -1,12 +1,15 @@
 import base64
+import io
 import json
 import math
 import os
+import shutil
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.request
-from flask import Flask, render_template, request, redirect, url_for, flash
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, make_response
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_wtf import CSRFProtect
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -83,6 +86,29 @@ def init_db():
     # Embedding stores for semantic search (Q&A) and retrieval-augmented answering (document chunks)
     conn.execute('CREATE TABLE IF NOT EXISTS qa_embeddings (qa_id INTEGER PRIMARY KEY, embedding TEXT NOT NULL)')
     conn.execute('CREATE TABLE IF NOT EXISTS chunk_embeddings (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER, chunk_idx INTEGER, chunk_text TEXT, embedding TEXT)')
+
+    # Background document-processing state (upload -> read/OCR -> FAQ generation -> embeddings)
+    conn.execute("CREATE TABLE IF NOT EXISTS processing_jobs (doc_id INTEGER PRIMARY KEY, "
+                 "status TEXT NOT NULL DEFAULT 'queued', stage TEXT, message TEXT, topic_id INTEGER, "
+                 "total_units INTEGER DEFAULT 0, done_units INTEGER DEFAULT 0, "
+                 "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    conn.execute('CREATE TABLE IF NOT EXISTS processing_progress (doc_id INTEGER, chunk_idx INTEGER, stage TEXT, '
+                 'PRIMARY KEY (doc_id, chunk_idx, stage))')
+    # Migration: jobs paused at the readability warning can be force-continued
+    # past the gate by explicit admin decision.
+    job_columns = [row['name'] for row in conn.execute('PRAGMA table_info(processing_jobs)').fetchall()]
+    if 'force_continue' not in job_columns:
+        conn.execute('ALTER TABLE processing_jobs ADD COLUMN force_continue INTEGER DEFAULT 0')
+    # A cancel request that never reached its worker (server restarted) is a
+    # cancellation, not an interruption.
+    conn.execute("UPDATE processing_jobs SET status = 'cancelled', "
+                 "message = 'Cancelled by admin (server restarted before the worker stopped).' "
+                 "WHERE status = 'cancel_requested'")
+    # Jobs left queued/processing by a previous server run can never finish;
+    # surface them as interrupted so the admin can resume them with Reprocess.
+    conn.execute("UPDATE processing_jobs SET status = 'interrupted', "
+                 "message = 'Processing was interrupted (server restart). Press Reprocess to continue.' "
+                 "WHERE status IN ('queued', 'processing')")
     
     default_settings = {
         'website_name': 'PathasFAQ',
@@ -141,7 +167,15 @@ SUPPORTED_INTERPRETATION_LANGUAGES = [
     'Bengali', 'Assamese', 'Gujarati', 'Malayalam', 'Punjabi', 'Odia',
 ]
 
-_SUPPORTED_SCRIPT_LABELS = {'English / Latin'} | {name for name, _, _ in SCRIPT_RANGES}
+# Script labels that count as interpretable. 'Sanskrit' is a refinement of the
+# combined Devanagari label (see detect_languages) and must be listed too.
+_SUPPORTED_SCRIPT_LABELS = ({'English / Latin', 'Sanskrit'}
+                            | {name for name, _, _ in SCRIPT_RANGES})
+
+# Devanagari is shared by Sanskrit, Hindi and Marathi; the combined label is
+# upgraded to plain 'Sanskrit' when classical Sanskrit markers are present.
+DEVANAGARI_LABEL = 'Hindi / Sanskrit / Marathi'
+SANSKRIT_MARKERS = ('इति', 'उवाच', 'श्लोक', 'नमः', 'इदम्', 'अस्मिन्')
 
 # File types accepted by the uploader.
 TEXT_DOCUMENT_EXTENSIONS = {'.txt', '.pdf', '.doc', '.docx'}
@@ -162,11 +196,28 @@ MEDIA_MIME_TYPES = {
 }
 
 
+def _looks_like_sanskrit(text):
+    """Heuristic: is this Devanagari text classical Sanskrit rather than
+    Hindi/Marathi prose? Uses the verse-separator double danda (॥) and the
+    density of classical Sanskrit markers."""
+    if text.count('\u0965') >= 3:  # ॥ DOUBLE DANDA — classical verse separator
+        return True
+    devanagari = sum(1 for ch in text if 0x0900 <= ord(ch) <= 0x097F)
+    if not devanagari:
+        return False
+    markers = sum(text.count(marker) for marker in SANSKRIT_MARKERS)
+    return markers >= 10 and markers / devanagari > 0.002
+
+
 def detect_languages(text):
     """Detect the scripts/languages present in text using Unicode blocks.
 
     Returns human-readable labels sorted by coverage, e.g.
-    ['Kannada', 'English / Latin'].
+    ['Kannada', 'English / Latin']. Devanagari keeps the combined
+    'Hindi / Sanskrit / Marathi' label unless classical Sanskrit markers
+    upgrade it to 'Sanskrit'. Latin letters only produce an 'English / Latin'
+    label when they are a meaningful share of the text, so stray Latin
+    characters inside an Indic book no longer mislabel the whole document.
     """
     counts = {}
     for ch in text:
@@ -176,14 +227,101 @@ def detect_languages(text):
                 counts[name] = counts.get(name, 0) + 1
                 break
     latin = sum(1 for ch in text if ('a' <= ch <= 'z') or ('A' <= ch <= 'Z'))
-    if latin >= 20:
+    indic = sum(counts.values())
+    if latin >= 20 and (not indic or latin > 0.05 * (latin + indic)):
         counts['English / Latin'] = latin
+    if counts.get(DEVANAGARI_LABEL) and _looks_like_sanskrit(text):
+        counts['Sanskrit'] = counts.pop(DEVANAGARI_LABEL)
     return sorted(counts, key=counts.get, reverse=True)
 
 
 def is_supported_language(label):
     """Whether texts in this detected language/script can be interpreted."""
     return label in _SUPPORTED_SCRIPT_LABELS
+
+
+def is_probably_garbled(text):
+    """True when extracted text looks like mis-decoded legacy-font garbage
+    (e.g. Kannada/Devanagari PDFs whose fonts lack Unicode mappings) rather
+    than real text. Used to trigger the visual-OCR fallback for PDFs.
+
+    Signals, sampled from three windows across the whole document:
+      - many Latin-1/Latin-Extended characters (Ä ø ã Ò « Š …),
+      - almost no genuine Indic-script characters,
+      - Latin letters dominate (the file is *supposed* to be text),
+      - symbol clutter (\\ ` ^ { } | ~) or implausibly long word-tokens.
+    Legitimate text — English, Kannada, Devanagari, even heavily accented
+    European prose — scores ~0 on the symbol/long-token signals, so it is
+    never flagged.
+    """
+    if not text or len(text) < 1500:
+        return False
+    windows = [text[:20000], text[len(text) // 3:][:20000], text[-40000:]]
+    weird = indic = letters = symbols = total = 0
+    token_lens = []
+    for sample in windows:
+        if not sample:
+            continue
+        total += len(sample)
+        weird += sum(1 for ch in sample if 0x00A1 <= ord(ch) <= 0x02AF)
+        indic += sum(1 for ch in sample if 0x0900 <= ord(ch) <= 0x0FFF)
+        letters += sum(1 for ch in sample if ('a' <= ch <= 'z') or ('A' <= ch <= 'Z'))
+        symbols += sum(1 for ch in sample if ch in '\\`^{}|~')
+        token_lens.extend(len(tok) for tok in sample.split()[:2000])
+    if not total or not letters:
+        return False
+    if not (weird / total > 0.03 and indic / total < 0.01 and letters / total > 0.20):
+        return False
+    mean_token = sum(token_lens) / len(token_lens) if token_lens else 0
+    return symbols / letters > 0.02 or mean_token > 9
+
+
+ILLEGIBLE_MARKER = '[ILLEGIBLE]'
+
+
+def assess_text_readability(text):
+    """Sample the whole document and report how readable it is.
+
+    The AI visual reader is asked to mark genuinely unreadable pages with
+    [ILLEGIBLE]; beyond that, this measures the share of characters in
+    scripts this version can interpret (Indic scripts, Latin/ASCII including
+    accented Latin-1/Latin-Extended prose) versus scripts it cannot read
+    (CJK, Cyrillic, ...). Returns a dict with 'readable_ratio',
+    'unreadable_ratio', 'illegible_pages' and a list of human-readable
+    'concerns' (empty when the text looks fully readable). The pipeline uses
+    it to pause a job (status 'needs_review') so the admin can decide
+    whether to continue processing or cancel.
+    """
+    if not text or not text.strip():
+        return {'readable_ratio': 0.0, 'unreadable_ratio': 0.0, 'illegible_pages': 0,
+                'concerns': ['No readable text could be extracted.']}
+    illegible_pages = text.count(ILLEGIBLE_MARKER)
+    windows = [text[:20000], text[len(text) // 2:][:20000], text[-40000:]]
+    readable = unreadable = total = 0
+    for sample in windows:
+        if not sample:
+            continue
+        total += len(sample)
+        for ch in sample:
+            code_point = ord(ch)
+            # Whitespace, ASCII + Latin-1/Latin-Extended (accented European
+            # prose is readable) and the known Indic script blocks count as
+            # readable; everything else (CJK, Cyrillic, Arabic, ...) does not.
+            if ch.isspace() or code_point <= 0x02FF or 0x0900 <= code_point <= 0x0FFF:
+                readable += 1
+            else:
+                unreadable += 1
+    unreadable_ratio = (unreadable / total) if total else 0.0
+    concerns = []
+    if illegible_pages:
+        concerns.append(f'the AI reader marked {illegible_pages} page(s) as illegible')
+    if unreadable_ratio > 0.05:
+        concerns.append(f'about {unreadable_ratio * 100:.0f}% of the text is in scripts or '
+                        'characters this version cannot interpret')
+    if is_probably_garbled(text):
+        concerns.append('parts of the text still look corrupted (mis-decoded legacy fonts)')
+    return {'readable_ratio': 1.0 - unreadable_ratio, 'unreadable_ratio': unreadable_ratio,
+            'illegible_pages': illegible_pages, 'concerns': concerns}
 
 
 def get_default_topic_id():
@@ -201,36 +339,86 @@ def get_default_topic_id():
 # screening) run on Google Gemini through its REST API, using only the Python
 # standard library. Get a FREE key at: https://aistudio.google.com/apikey
 GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta'
-DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash'
+# gemini-2.5-flash was retired for this API key (HTTP 404); the API itself
+# recommends these replacements. Override in .env via GEMINI_MODEL / GEMINI_VISION_MODEL.
+DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
+DEFAULT_GEMINI_VISION_MODEL = 'gemini-3.5-flash'
 DEFAULT_GEMINI_EMBED_MODEL = 'gemini-embedding-001'
+# When the configured model is retired/unavailable (HTTP 404), these are tried
+# automatically so uploads and searches keep working across model deprecations.
+GEMINI_MODEL_FALLBACKS = ('gemini-3.5-flash', 'gemini-flash-latest')
+# Transient free-tier failures (429 quota, 503 high demand) are retried with
+# these delays (seconds) between attempts.
+GEMINI_RETRY_BACKOFFS = (10, 30, 90)
+# Maximum number of document chunks converted into FAQs / search embeddings.
+# Raise FAQ_MAX_CHUNKS in .env for very large books.
+FAQ_MAX_CHUNKS = int(os.getenv('FAQ_MAX_CHUNKS', '800'))
+# Pages per batch when Gemini visually reads (OCRs) a PDF whose text layer
+# cannot be decoded (e.g. legacy Kannada/Devanagari fonts without Unicode maps).
+PDF_VISION_BATCH_PAGES = int(os.getenv('PDF_VISION_BATCH_PAGES', '12'))
 
 
-def gemini_request(url, payload, timeout=180):
-    """POST a JSON payload to the Gemini REST API. Returns parsed JSON or None."""
+def _gemini_model_from_url(url):
+    """Extract the model name from a Gemini REST URL (or None)."""
+    try:
+        return url.split('/models/')[1].split(':')[0]
+    except (IndexError, AttributeError):
+        return None
+
+
+def gemini_request(url, payload, timeout=180, max_retries=1):
+    """POST a JSON payload to the Gemini REST API. Returns parsed JSON or None.
+
+    Resilience built in (the free tier fails in characteristic ways):
+      - 429 (quota) / 503 (high demand): retried with backoff (GEMINI_RETRY_BACKOFFS).
+      - 404 (model retired for this key): the URL is transparently rewritten to
+        the next model in GEMINI_MODEL_FALLBACKS and the call is retried.
+    """
     api_key = os.getenv('GEMINI_API_KEY')
     if not api_key:
         return None
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode('utf-8'),
-        headers={'Content-Type': 'application/json', 'x-goog-api-key': api_key})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        detail = ''
+    tried_models = set()
+    attempt = 0
+    while True:
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'x-goog-api-key': api_key})
         try:
-            detail = json.loads(e.read().decode('utf-8')).get('error', {}).get('message', '')
-        except Exception:
-            pass
-        print(f'Gemini API error {e.code}: {detail or e.reason}')
-        if e.code == 429:
-            print('Gemini free-tier quota exceeded — wait a moment, or set GEMINI_MODEL in .env '
-                  'to a lighter model such as gemini-2.5-flash-lite.')
-        return None
-    except Exception as e:
-        print('Gemini API error:', e)
-        return None
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            detail = ''
+            try:
+                detail = json.loads(e.read().decode('utf-8')).get('error', {}).get('message', '')
+            except Exception:
+                pass
+            model = _gemini_model_from_url(url)
+            # Retired/unavailable model: switch to a fallback and retry.
+            if e.code == 404 and model and ':generateContent' in url:
+                tried_models.add(model)
+                next_model = next((fb for fb in GEMINI_MODEL_FALLBACKS if fb not in tried_models), None)
+                if next_model:
+                    print(f'Gemini model "{model}" unavailable ({detail or e.reason}); '
+                          f'retrying with "{next_model}".')
+                    url = url.replace(f'/models/{model}', f'/models/{next_model}')
+                    continue
+            # Transient free-tier failure: back off and retry.
+            if e.code in (429, 503) and attempt < max_retries:
+                wait = GEMINI_RETRY_BACKOFFS[min(attempt, len(GEMINI_RETRY_BACKOFFS) - 1)]
+                print(f'Gemini API {e.code} ({detail or e.reason}) — retrying in {wait}s '
+                      f'(attempt {attempt + 1}/{max_retries})')
+                time.sleep(wait)
+                attempt += 1
+                continue
+            print(f'Gemini API error {e.code}: {detail or e.reason}')
+            if e.code == 429:
+                print('Gemini free-tier quota exceeded — wait a moment, or set GEMINI_MODEL in .env '
+                      'to a lighter model such as gemini-3.5-flash-lite.')
+            return None
+        except Exception as e:
+            print('Gemini API error:', e)
+            return None
 
 
 def extract_gemini_text(data):
@@ -244,7 +432,7 @@ def extract_gemini_text(data):
     return ''.join(part.get('text', '') for part in parts).strip() or None
 
 
-def gemini_generate(user_prompt, system_prompt, max_output_tokens=8192, timeout=180):
+def gemini_generate(user_prompt, system_prompt, max_output_tokens=8192, timeout=180, max_retries=1):
     """Generate text with a Gemini model. Returns the text, or None on failure."""
     model = os.getenv('GEMINI_MODEL', DEFAULT_GEMINI_MODEL)
     payload = {
@@ -252,16 +440,17 @@ def gemini_generate(user_prompt, system_prompt, max_output_tokens=8192, timeout=
         'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
         'generationConfig': {'temperature': 0, 'maxOutputTokens': max_output_tokens},
     }
-    data = gemini_request(f'{GEMINI_API_BASE}/models/{model}:generateContent', payload, timeout)
+    data = gemini_request(f'{GEMINI_API_BASE}/models/{model}:generateContent', payload, timeout, max_retries)
     return extract_gemini_text(data)
 
 
-def gemini_embed(text):
+def gemini_embed(text, max_retries=1):
     """Multilingual embedding vector (supports Kannada) via Gemini.
     Returns the vector as a list of floats, or None on failure."""
     model = os.getenv('GEMINI_EMBED_MODEL', DEFAULT_GEMINI_EMBED_MODEL)
     payload = {'content': {'parts': [{'text': text[:8000]}]}}
-    data = gemini_request(f'{GEMINI_API_BASE}/models/{model}:embedContent', payload, timeout=60)
+    data = gemini_request(f'{GEMINI_API_BASE}/models/{model}:embedContent', payload, timeout=60,
+                          max_retries=max_retries)
     if not data:
         return None
     return (data.get('embedding') or {}).get('values') or None
@@ -441,8 +630,10 @@ def transcribe_media(filepath):
     ext = os.path.splitext(filepath)[1].lower()
     mime_type = MEDIA_MIME_TYPES.get(ext, 'application/octet-stream')
     prompt = ('Transcribe ALL speech in this audio/video file verbatim, in its original '
-              'language and script. Do not translate, summarize, or add anything. '
-              'Output only the transcription text.')
+              'language and script. These talks are typically in Kannada and/or Sanskrit — '
+              'keep the printed/spoken language exactly (Kannada script, Devanagari for '
+              'Sanskrit); do NOT romanize, transliterate, translate, summarize or add '
+              'anything. Output only the transcription text.')
     model = os.getenv('GEMINI_MODEL', DEFAULT_GEMINI_MODEL)
     generate_url = f'{GEMINI_API_BASE}/models/{model}:generateContent'
 
@@ -462,7 +653,7 @@ def transcribe_media(filepath):
             ]}],
             'generationConfig': {'temperature': 0, 'maxOutputTokens': 65536},
         }
-        return extract_gemini_text(gemini_request(generate_url, payload, timeout=600)) or ''
+        return extract_gemini_text(gemini_request(generate_url, payload, timeout=600, max_retries=2)) or ''
 
     # Large-file path: Gemini resumable Files API
     file_resource = gemini_upload_file(filepath, mime_type)
@@ -483,9 +674,133 @@ def transcribe_media(filepath):
             ]}],
             'generationConfig': {'temperature': 0, 'maxOutputTokens': 65536},
         }
-        return extract_gemini_text(gemini_request(generate_url, payload, timeout=1800)) or ''
+        return extract_gemini_text(gemini_request(generate_url, payload, timeout=1800, max_retries=2)) or ''
     finally:
         gemini_delete_file(file_name)
+
+
+def ocr_cache_dir(doc_id):
+    """Directory where per-batch visual-OCR results are cached so a cancelled
+    or interrupted reading never repeats AI work (each batch is one file)."""
+    return os.path.join(app.config['UPLOAD_FOLDER'], 'ocr_cache', f'doc_{doc_id}')
+
+
+def transcribe_pdf_visually(filepath, progress_cb=None, should_cancel=None, cache_dir=None):
+    """Recover text from a PDF whose embedded text layer cannot be decoded
+    (legacy Indic fonts without Unicode mappings) by having Gemini VISUALLY
+    read the rendered pages, batch by batch.
+
+    progress_cb(pages_done, pages_total) is invoked after every batch so the
+    admin dashboard can show live progress. should_cancel() is checked before
+    every batch; when it returns True a PipelineCancelled is raised so the
+    caller can stop cleanly. When cache_dir is given, every successfully read
+    batch is stored there as a small text file and reused on later runs —
+    cancelling or a server restart then never repeats (or re-pays for) OCR
+    work. Returns the concatenated transcription (empty string on total failure).
+    """
+    if not os.getenv('GEMINI_API_KEY'):
+        return ''
+    from PyPDF2 import PdfReader, PdfWriter
+    try:
+        reader = PdfReader(filepath)
+        total_pages = len(reader.pages)
+    except Exception as e:
+        print('Visual OCR: cannot open PDF:', e)
+        return ''
+    vision_model = os.getenv('GEMINI_VISION_MODEL', DEFAULT_GEMINI_VISION_MODEL)
+    generate_url = f'{GEMINI_API_BASE}/models/{vision_model}:generateContent'
+    prompt = ('Transcribe ALL text visible on these pages verbatim, in the original '
+              'language and script. These books are typically written in Kannada and '
+              'Sanskrit — keep the printed scripts (Kannada, Devanagari for Sanskrit) '
+              'exactly; do NOT romanize, transliterate, translate, summarize or add '
+              'anything. If a page is genuinely illegible, output [ILLEGIBLE] for that '
+              'page. Output only the transcription text.')
+    # batch start page -> transcribed text (seeded from the on-disk cache)
+    transcribed = {}
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+        for name in os.listdir(cache_dir):
+            if not (name.startswith('pages_') and name.endswith('.txt')):
+                continue
+            try:
+                start_page = int(name[len('pages_'):-len('.txt')])
+            except ValueError:
+                continue
+            try:
+                with open(os.path.join(cache_dir, name), 'r', encoding='utf-8') as f:
+                    cached = f.read()
+                if cached.strip():
+                    transcribed[start_page] = cached
+            except OSError:
+                pass
+    for start in range(0, total_pages, PDF_VISION_BATCH_PAGES):
+        if should_cancel is not None and should_cancel():
+            raise PipelineCancelled()
+        end = min(start + PDF_VISION_BATCH_PAGES, total_pages)
+        if start in transcribed:
+            # Already read in a previous run (cache hit) — no AI call needed.
+            if progress_cb:
+                progress_cb(end, total_pages)
+            continue
+        writer = PdfWriter()
+        for page_no in range(start, end):
+            writer.add_page(reader.pages[page_no])
+        buf = io.BytesIO()
+        writer.write(buf)
+        data = buf.getvalue()
+        text = ''
+        if len(data) <= MAX_INLINE_MEDIA_MB * 1024 * 1024:
+            # Fast path: send the page batch inline (no upload/processing wait).
+            payload = {
+                'contents': [{'role': 'user', 'parts': [
+                    {'text': prompt},
+                    {'inline_data': {'mime_type': 'application/pdf',
+                                     'data': base64.b64encode(data).decode()}},
+                ]}],
+                'generationConfig': {'temperature': 0, 'maxOutputTokens': 65536},
+            }
+            text = extract_gemini_text(
+                gemini_request(generate_url, payload, timeout=600, max_retries=3)) or ''
+        else:
+            # Oversized batch: resumable Files API, then delete the stored copy.
+            tmp_path = f'{filepath}.ocr_batch_{start}.pdf'
+            try:
+                with open(tmp_path, 'wb') as f:
+                    f.write(data)
+                resource = gemini_upload_file(tmp_path, 'application/pdf')
+                if resource:
+                    file_name = resource.get('name')
+                    file_uri = resource.get('uri') or (f'{GEMINI_API_BASE}/{file_name}' if file_name else None)
+                    if file_uri and gemini_wait_for_file(file_name):
+                        payload = {
+                            'contents': [{'role': 'user', 'parts': [
+                                {'text': prompt},
+                                {'file_data': {'mime_type': 'application/pdf', 'file_uri': file_uri}},
+                            ]}],
+                            'generationConfig': {'temperature': 0, 'maxOutputTokens': 65536},
+                        }
+                        text = extract_gemini_text(
+                            gemini_request(generate_url, payload, timeout=1800, max_retries=3)) or ''
+                    if file_name:
+                        gemini_delete_file(file_name)
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        if text:
+            transcribed[start] = text
+            if cache_dir:
+                # Persist the batch so a cancel/restart/resume never repeats it.
+                try:
+                    with open(os.path.join(cache_dir, f'pages_{start:06d}.txt'), 'w',
+                              encoding='utf-8') as f:
+                        f.write(text)
+                except OSError as e:
+                    print('Visual OCR cache write failed (ignored):', e)
+        if progress_cb:
+            progress_cb(end, total_pages)
+    return '\n\n'.join(transcribed[p] for p in sorted(transcribed))
 
 
 def extract_text(filepath):
@@ -519,9 +834,11 @@ def extract_text(filepath):
         print('Document extraction error:', e)
         return ''
 
-def chunk_text(text, max_chars=4000, max_chunks=40):
+def chunk_text(text, max_chars=4000, max_chunks=FAQ_MAX_CHUNKS):
     """Split text into <=max_chars chunks on line boundaries (hard-splitting
-    oversized lines). Used for FAQ generation, embeddings and RAG retrieval."""
+    oversized lines). Used for FAQ generation, embeddings and RAG retrieval.
+    The cap (FAQ_MAX_CHUNKS, .env-overridable) keeps very large books bounded;
+    processing is resumable, so raising it only means more of the book gets read."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     chunks = []
     current = ''
@@ -545,12 +862,12 @@ def chunk_text(text, max_chars=4000, max_chunks=40):
     return chunks[:max_chunks]
 
 
-def get_embedding(text):
+def get_embedding(text, max_retries=1):
     """Embedding vector via Gemini (multilingual, including Kannada).
     Returns None when no API key or on error."""
     if not os.getenv('GEMINI_API_KEY') or not text or not text.strip():
         return None
-    return gemini_embed(text)
+    return gemini_embed(text, max_retries=max_retries)
 
 
 def cosine_similarity(a, b):
@@ -621,19 +938,6 @@ def embed_qa_entry(qa_id):
         conn.close()
 
 
-def embed_document_chunks(doc_id, text):
-    """Store embeddings of a document's chunks for retrieval-augmented answering."""
-    chunks = chunk_text(text)
-    conn = get_db_connection()
-    for idx, chunk in enumerate(chunks):
-        embedding = get_embedding(chunk)
-        if embedding:
-            conn.execute('INSERT INTO chunk_embeddings (doc_id, chunk_idx, chunk_text, embedding) VALUES (?, ?, ?, ?)',
-                         (doc_id, idx, chunk, json.dumps(embedding)))
-    conn.commit()
-    conn.close()
-
-
 FAQ_SYSTEM_PROMPT = (
     'You are a precise text analyst building a knowledge base about Madhava philosophy (Dvaita Vedanta).\n'
     'Extract question-and-answer pairs from the SOURCE TEXT given by the user.\n'
@@ -644,7 +948,10 @@ FAQ_SYSTEM_PROMPT = (
     '3. Questions may be phrased naturally but must ask only about content literally present in the SOURCE TEXT.\n'
     '4. Never use outside knowledge and never interpret beyond what the text literally says.\n'
     '5. If the SOURCE TEXT contains nothing worth turning into a Q&A, return an empty JSON array.\n'
-    'Respond ONLY with a JSON array: [{"question": "...", "answer": "...", "verbatim_quote": "..."}].'
+    '6. The SOURCE TEXT may be in Kannada, Sanskrit (Devanagari) or another Indian language. '
+    'Questions may be phrased in English or in the source language, but every answer and '
+    'verbatim_quote must stay in the ORIGINAL script — never translate, transliterate or romanize.\n'
+    'Respond ONLY with a JSON array: [{"question": "...", "answer": "...", "verbatim_quote": "..."}]'
 )
 
 RAG_SYSTEM_PROMPT = (
@@ -655,7 +962,9 @@ RAG_SYSTEM_PROMPT = (
     'Never add your own knowledge, logic, conclusions, or interpretation.\n'
     '2. Quote the source text VERBATIM (in its original language) wherever you state a fact.\n'
     '3. If the source passages do not clearly contain the answer, reply with exactly: CANNOT_INTERPRET\n'
-    '4. Never guess, generalize, or stitch passages together into a conclusion the text does not state.'
+    '4. Never guess, generalize, or stitch passages together into a conclusion the text does not state.\n'
+    '5. The source passages may be in Kannada or Sanskrit (Devanagari): always quote them in their '
+    'original script and never translate or romanize a quote.'
 )
 
 
@@ -671,52 +980,378 @@ def parse_json_array(content):
     return json.loads(content[start:end + 1])
 
 
-def generate_faqs_from_document(doc_id, text, topic_id):
-    """Turn a document into VERBATIM Q&A entries (pending admin review).
+# ---------------------------------------------------------------------------
+# Background document processing: upload -> read/OCR -> FAQ generation -> embeddings
+# ---------------------------------------------------------------------------
+PROCESSING_STAGE_LABELS = {
+    'reading': 'Reading document',
+    'transcribing': 'Transcribing audio/video',
+    'visual_ocr': 'AI visual reading (OCR)',
+    'generating_faqs': 'Generating FAQs',
+    'embedding_chunks': 'Building search embeddings',
+    'done': 'Done',
+}
 
-    Every stored answer is programmatically verified to be an exact
-    (whitespace-normalized) substring of the source chunk it came from;
-    entries that are not verbatim are rejected and never stored.
-    Returns (inserted_count, rejected_count).
-    """
-    if not os.getenv('GEMINI_API_KEY'):
-        return 0, 0
-    inserted = rejected = 0
+_processing_threads = {}
+
+# Cancel cooperation: the admin can stop a running job from the dashboard; the
+# worker checks this at every batch/chunk boundary (an AI call already in
+# flight runs to completion, then the job stops). Completed work is kept —
+# OCR batches are cached on disk and chunk progress in processing_progress —
+# so Reprocess resumes instead of repeating it.
+_cancel_events = {}
+
+
+class PipelineCancelled(Exception):
+    """Raised inside a worker thread when the admin cancels a running job."""
+
+
+def _cancel_requested(doc_id):
+    """True when the admin asked this document's job to stop (in-memory event
+    for the live worker, DB status as the durable fallback)."""
+    event = _cancel_events.get(doc_id)
+    if event is not None and event.is_set():
+        return True
+    row = _job_get(doc_id)
+    return bool(row and row['status'] in ('cancelled', 'cancel_requested'))
+
+
+# doc_id -> {'done': int, 'when': float, 'rate': units/sec or None}; lets the
+# dashboard estimate the REMAINING time of a running job from its pace.
+_job_timing = {}
+
+
+def _record_unit_timing(doc_id, done_units):
+    now = time.monotonic()
+    prev = _job_timing.get(doc_id)
+    rate = prev['rate'] if prev else None
+    if prev is not None and done_units > prev['done']:
+        elapsed = now - prev['when']
+        if elapsed > 0.5:
+            instantaneous = (done_units - prev['done']) / elapsed
+            rate = instantaneous if rate is None else 0.6 * rate + 0.4 * instantaneous
+    _job_timing[doc_id] = {'done': done_units, 'when': now, 'rate': rate}
+
+
+def _eta_seconds(doc_id, total_units, done_units):
+    """Estimated seconds until a running job finishes (None when unknown)."""
+    if not total_units or done_units >= total_units:
+        return None
+    timing = _job_timing.get(doc_id)
+    if not timing or not timing['rate'] or timing['rate'] <= 0:
+        return None
+    remaining = (total_units - done_units) / timing['rate']
+    return int(remaining) if remaining >= 5 else None
+
+
+def format_eta(seconds):
+    """Human 'about …' duration string for the dashboard ('' when unknown)."""
+    if seconds is None:
+        return ''
+    seconds = int(seconds)
+    if seconds < 60:
+        return f'about {seconds}s'
+    minutes, secs = divmod(seconds, 60)
+    if minutes < 60:
+        return f'about {minutes}m {secs:02d}s' if secs else f'about {minutes}m'
+    hours, minutes = divmod(minutes, 60)
+    return f'about {hours}h {minutes:02d}m' if minutes else f'about {hours}h'
+
+
+def _job_set(doc_id, **fields):
+    """Update the processing-job row for a document (tracking unit timing so
+    the dashboard can estimate the remaining time)."""
+    if not fields:
+        return
+    if 'done_units' in fields and fields['done_units'] is not None:
+        _record_unit_timing(doc_id, fields['done_units'])
+    keys = ', '.join(f'{k} = ?' for k in fields)
     conn = get_db_connection()
-    for chunk in chunk_text(text):
-        content = gemini_generate(
-            f'SOURCE TEXT:\n"""\n{chunk}\n"""\n\nExtract the Q&A pairs as a JSON array.',
-            FAQ_SYSTEM_PROMPT)
-        if not content:
-            continue
-        try:
-            pairs = parse_json_array(content)
-        except Exception as e:
-            print('FAQ generation error:', e)
-            continue
-        if not isinstance(pairs, list):
-            continue
-        normalized_chunk = normalize_for_verbatim_check(chunk)
-        for pair in pairs:
-            if not isinstance(pair, dict):
-                continue
-            question = (pair.get('question') or '').strip()
-            answer = (pair.get('answer') or '').strip()
-            quote = (pair.get('verbatim_quote') or '').strip()
-            if not question or not answer:
-                continue
-            # Verbatim enforcement: the answer must appear word-for-word in the source.
-            if normalize_for_verbatim_check(answer) not in normalized_chunk:
-                rejected += 1
-                continue
-            conn.execute(
-                'INSERT INTO qa_database (topic_id, question, answer, source_doc_id, verbatim_quote, review_status, generated) '
-                "VALUES (?, ?, ?, ?, ?, 'pending', 1)",
-                (topic_id, question, answer, doc_id, quote or answer))
-            inserted += 1
+    conn.execute(f'UPDATE processing_jobs SET {keys}, updated_at = CURRENT_TIMESTAMP WHERE doc_id = ?',
+                 (*fields.values(), doc_id))
     conn.commit()
     conn.close()
-    return inserted, rejected
+
+
+def _job_get(doc_id):
+    conn = get_db_connection()
+    row = conn.execute('SELECT * FROM processing_jobs WHERE doc_id = ?', (doc_id,)).fetchone()
+    conn.close()
+    return row
+
+
+def start_document_pipeline(doc_id, topic_id):
+    """Process an uploaded document in a background daemon thread so the upload
+    request returns immediately, even for 1000+ page books."""
+    # A fresh run: forget any previous cancel request and timing history.
+    _cancel_events.pop(doc_id, None)
+    _job_timing.pop(doc_id, None)
+    thread = threading.Thread(target=run_document_pipeline, args=(doc_id, topic_id),
+                              name=f'doc-pipeline-{doc_id}', daemon=True)
+    _processing_threads[doc_id] = thread
+    thread.start()
+    return thread
+
+
+def wait_for_processing(doc_id, timeout=120):
+    """Block until a document's processing job is no longer queued/running.
+    Convenience helper for tests and diagnostics. Returns the final job row."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        row = _job_get(doc_id)
+        if not row or row['status'] not in ('queued', 'processing'):
+            return row
+        thread = _processing_threads.get(doc_id)
+        if thread is not None and not thread.is_alive():
+            # Thread exited without updating status (shouldn't happen); stop waiting.
+            return row
+        time.sleep(0.2)
+    return _job_get(doc_id)
+
+
+def run_document_pipeline(doc_id, topic_id):
+    """Background worker: turn an uploaded document into searchable FAQs.
+
+    Stage 1 makes readable text available (transcription for audio/video, AI
+    visual reading for PDFs with undecodable text layers); stage 2 generates
+    verbatim FAQ entries (pending admin review) from every chunk; stage 3
+    stores chunk embeddings. Progress lives in processing_jobs (admin
+    dashboard) and completed chunks in processing_progress, so Reprocess
+    resumes instead of repeating or duplicating work.
+    """
+    conn = get_db_connection()
+    doc = conn.execute('SELECT * FROM documents WHERE id = ?', (doc_id,)).fetchone()
+    conn.close()
+    if not doc:
+        return
+    filepath = doc['filepath']
+    ext = os.path.splitext(filepath)[1].lower()
+    content = doc['content'] or ''
+    # Set when the admin saw the readability warning and chose to continue:
+    # skips re-OCRing an already-read PDF and bypasses the readability gate.
+    job_row = _job_get(doc_id)
+    force_continue = bool(job_row and 'force_continue' in job_row.keys() and job_row['force_continue'])
+
+    def set_job(**fields):
+        _job_set(doc_id, **fields)
+
+    def cancel_check():
+        return _cancel_requested(doc_id)
+
+    try:
+        # --- Stage 1: make sure we have readable text -----------------------
+        set_job(status='processing', stage='reading')
+        if not content.strip():
+            if ext in AUDIO_VIDEO_EXTENSIONS:
+                set_job(stage='transcribing', total_units=0, done_units=0,
+                        message='Transcribing speech (large files may take a few minutes)…')
+                content = transcribe_media(filepath)
+                if content.strip():
+                    flagged, reason = content_moderation(content)
+                    if flagged:
+                        try:
+                            os.remove(filepath)
+                        except OSError:
+                            pass
+                        set_job(status='rejected',
+                                message=f'Upload rejected: content flagged as offensive or malicious ({reason}).')
+                        return
+                    detected = detect_languages(content)
+                    conn = get_db_connection()
+                    conn.execute('UPDATE documents SET content = ?, language = ? WHERE id = ?',
+                                 (content, ', '.join(detected) if detected else 'No text detected', doc_id))
+                    conn.commit()
+                    conn.close()
+        elif is_probably_garbled(content) and ext != '.pdf':
+            set_job(status='failed',
+                    message='Extracted text looks corrupted/unreadable, so no FAQs were generated. '
+                            'Please upload a readable version of this document.')
+            return
+
+        if ext == '.pdf' and not force_continue and (not content.strip() or is_probably_garbled(content)):
+            if not os.getenv('GEMINI_API_KEY'):
+                set_job(status='failed',
+                        message="This PDF's text layer could not be decoded, and visual reading needs "
+                                'GEMINI_API_KEY (add it to .env, then press Reprocess).')
+                return
+            set_job(stage='visual_ocr', total_units=0, done_units=0,
+                    message='Reading pages visually with AI… (Cancel stops it; read batches are kept)')
+            ocr_text = transcribe_pdf_visually(
+                filepath,
+                progress_cb=lambda done, total: set_job(
+                    total_units=total, done_units=done,
+                    message=f'AI visual reading: page {done}/{total}'),
+                should_cancel=cancel_check,
+                cache_dir=ocr_cache_dir(doc_id))
+            if ocr_text.strip() and not is_probably_garbled(ocr_text):
+                content = ocr_text
+                detected = detect_languages(content)
+                conn = get_db_connection()
+                conn.execute('UPDATE documents SET content = ?, language = ? WHERE id = ?',
+                             (content, ', '.join(detected) if detected else 'Unknown / unsupported script', doc_id))
+                conn.commit()
+                conn.close()
+            else:
+                set_job(status='failed',
+                        message="This PDF's text layer could not be decoded and AI visual reading did not "
+                                'return usable text. Please upload an OCR-processed (Unicode) version instead.')
+                return
+
+        if not content.strip():
+            set_job(status='failed',
+                    message='No readable text could be extracted, so the document cannot yet be used for '
+                            'FAQ generation, search or AI answers.')
+            return
+
+        if not os.getenv('GEMINI_API_KEY'):
+            set_job(status='ready', stage='done', total_units=0, done_units=0,
+                    message='Text stored. AI features are disabled (no GEMINI_API_KEY), so no FAQs or '
+                            'embeddings were generated.')
+            return
+
+        # --- Readability gate: if the text is not fully readable, do NOT burn
+        # quota generating FAQs from partially broken content. Pause with a
+        # clear warning and let the admin decide: Continue anyway, or Cancel.
+        report = assess_text_readability(content)
+        if report['concerns'] and not force_continue:
+            set_job(status='needs_review',
+                    message='Readability warning — ' + '; '.join(report['concerns']) +
+                            f" (about {report['readable_ratio'] * 100:.0f}% readable). "
+                            'Decide: press Continue to process anyway, or Cancel to stop. '
+                            'Completed reading is kept, so continuing resumes where it stopped.')
+            return
+
+        # --- Stage 2: verbatim FAQ generation (pending admin review) --------
+        chunks = chunk_text(content)
+        total = len(chunks)
+        set_job(stage='generating_faqs', total_units=total, done_units=0,
+                message=f'Generating FAQs from {total} chunk(s)…')
+        conn = get_db_connection()
+        done_faqs = {row['chunk_idx'] for row in conn.execute(
+            "SELECT chunk_idx FROM processing_progress WHERE doc_id = ? AND stage = 'faq'", (doc_id,))}
+        conn.close()
+        inserted = rejected = failed = 0
+        for idx, chunk in enumerate(chunks):
+            if cancel_check():
+                raise PipelineCancelled()
+            if idx in done_faqs:
+                continue
+            model_output = gemini_generate(
+                f'SOURCE TEXT:\n"""\n{chunk}\n"""\n\nExtract the Q&A pairs as a JSON array.',
+                FAQ_SYSTEM_PROMPT, max_retries=3)
+            if model_output is None:
+                failed += 1
+                set_job(done_units=idx + 1,
+                        message=f'Generating FAQs… ({failed} chunk(s) failed — AI quota/error; '
+                                'Reprocess will retry them)')
+                continue
+            try:
+                pairs = parse_json_array(model_output)
+            except Exception as e:
+                print('FAQ generation error:', e)
+                pairs = []
+            if not isinstance(pairs, list):
+                pairs = []
+            normalized_chunk = normalize_for_verbatim_check(chunk)
+            chunk_inserted = chunk_rejected = 0
+            conn = get_db_connection()
+            try:
+                for pair in pairs:
+                    if not isinstance(pair, dict):
+                        continue
+                    question = (pair.get('question') or '').strip()
+                    answer = (pair.get('answer') or '').strip()
+                    quote = (pair.get('verbatim_quote') or '').strip()
+                    if not question or not answer:
+                        continue
+                    # Verbatim enforcement: the answer must appear word-for-word
+                    # in the source chunk; anything else is never stored.
+                    if normalize_for_verbatim_check(answer) not in normalized_chunk:
+                        chunk_rejected += 1
+                        continue
+                    conn.execute(
+                        'INSERT INTO qa_database (topic_id, question, answer, source_doc_id, verbatim_quote, review_status, generated) '
+                        "VALUES (?, ?, ?, ?, ?, 'pending', 1)",
+                        (topic_id, question, answer, doc_id, quote or answer))
+                    chunk_inserted += 1
+                # Mark the chunk done in the SAME transaction as its Q&A inserts,
+                # so a crash can never cause duplicates or skips on resume.
+                conn.execute('INSERT INTO processing_progress (doc_id, chunk_idx, stage) VALUES (?, ?, ?)',
+                             (doc_id, idx, 'faq'))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+            inserted += chunk_inserted
+            rejected += chunk_rejected
+            set_job(done_units=idx + 1,
+                    message=f'Generated {inserted} FAQ(s) so far from {total} chunk(s)…')
+
+        # --- Stage 3: chunk embeddings for retrieval-augmented answers ------
+        set_job(stage='embedding_chunks', total_units=total, done_units=0,
+                message='Building search embeddings…')
+        conn = get_db_connection()
+        done_embeds = {row['chunk_idx'] for row in conn.execute(
+            "SELECT chunk_idx FROM processing_progress WHERE doc_id = ? AND stage = 'embed'", (doc_id,))}
+        conn.close()
+        embedded = embed_failed = 0
+        for idx, chunk in enumerate(chunks):
+            if cancel_check():
+                raise PipelineCancelled()
+            if idx in done_embeds:
+                continue
+            embedding = get_embedding(chunk, max_retries=3)
+            if not embedding:
+                embed_failed += 1
+                set_job(done_units=idx + 1,
+                        message=f'Building embeddings… ({embed_failed} failed — AI quota/error; '
+                                'Reprocess will retry them)')
+                continue
+            conn = get_db_connection()
+            try:
+                # Remove any stale row for this chunk first (e.g. embeddings
+                # created by an older version before progress tracking), so a
+                # re-run never leaves duplicates behind.
+                conn.execute('DELETE FROM chunk_embeddings WHERE doc_id = ? AND chunk_idx = ?', (doc_id, idx))
+                conn.execute('INSERT INTO chunk_embeddings (doc_id, chunk_idx, chunk_text, embedding) '
+                             'VALUES (?, ?, ?, ?)', (doc_id, idx, chunk, json.dumps(embedding)))
+                conn.execute('INSERT INTO processing_progress (doc_id, chunk_idx, stage) VALUES (?, ?, ?)',
+                             (doc_id, idx, 'embed'))
+                conn.commit()
+            finally:
+                conn.close()
+            embedded += 1
+            set_job(done_units=idx + 1, message=f'Embedded {embedded} chunk(s)…')
+
+        # --- Done: summarise what this run produced --------------------------
+        conn = get_db_connection()
+        total_qa = conn.execute('SELECT COUNT(*) AS c FROM qa_database WHERE source_doc_id = ?',
+                                (doc_id,)).fetchone()['c']
+        conn.close()
+        summary = (f'{inserted} verbatim FAQ(s) generated in this run (pending admin review); '
+                   f'document now has {total_qa} Q&A entries in total.')
+        if rejected:
+            summary += f' {rejected} generated entry/entries were rejected (not verbatim quotes of the source).'
+        if failed or embed_failed:
+            summary += (f' {failed + embed_failed} chunk(s) failed due to AI errors/quota — '
+                        'press Reprocess to retry them.')
+        if total and len(content) > total * 4000:
+            summary += (f' NOTE: the document is larger than the FAQ_MAX_CHUNKS limit '
+                        f'({FAQ_MAX_CHUNKS} chunks processed); raise FAQ_MAX_CHUNKS in .env to read more.')
+        if report['concerns'] and force_continue:
+            summary += (' NOTE: continued past the readability warning — ' +
+                        '; '.join(report['concerns']) + '.')
+        set_job(status='ready', stage='done', total_units=total, done_units=total, message=summary)
+    except PipelineCancelled:
+        print(f'Document pipeline cancelled by admin (doc {doc_id})')
+        set_job(status='cancelled',
+                message='Cancelled by admin. Completed work is saved — press Reprocess to resume '
+                        'where it stopped.')
+    except Exception as e:
+        print(f'Document pipeline error (doc {doc_id}):', e)
+        set_job(status='failed', message=f'Processing failed: {e}')
 
 
 def generate_ai_answer(query, topic_id):
@@ -810,7 +1445,12 @@ def index():
             conn.commit()
             conn.close()
 
-    return render_template('index.html', topics=topics, results=results, selected_topic=selected_topic, query=query, unanswered_message=unanswered_message, ai_answer=ai_answer, supported_languages=SUPPORTED_INTERPRETATION_LANGUAGES)
+    response = make_response(render_template('index.html', topics=topics, results=results, selected_topic=selected_topic, query=query, unanswered_message=unanswered_message, ai_answer=ai_answer, supported_languages=SUPPORTED_INTERPRETATION_LANGUAGES))
+    # Never let the browser re-show an outdated results page (back button /
+    # back-forward cache): results must always match the query in the URL.
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    return response
 
 @app.route('/login', methods=['GET', 'POST'])
 def admin_login():
@@ -844,9 +1484,17 @@ def admin_dashboard():
     unanswered = conn.execute('SELECT uq.*, t.name as topic_name FROM unanswered_questions uq LEFT JOIN topics t ON uq.topic_id = t.id WHERE uq.status = \'pending\' ORDER BY uq.created_at DESC').fetchall()
     resolved = conn.execute('SELECT uq.*, t.name as topic_name FROM unanswered_questions uq LEFT JOIN topics t ON uq.topic_id = t.id WHERE uq.status = \'resolved\' ORDER BY COALESCE(uq.resolved_at, uq.created_at) DESC').fetchall()
     pending_faqs = conn.execute("SELECT qa.*, t.name as topic_name FROM qa_database qa LEFT JOIN topics t ON qa.topic_id = t.id WHERE qa.review_status = 'pending' ORDER BY qa.id DESC").fetchall()
+    jobs = {row['doc_id']: dict(row) for row in conn.execute('SELECT * FROM processing_jobs').fetchall()}
     conn.close()
+    # Attach a human-readable remaining-time estimate to running jobs.
+    for job_id, job in jobs.items():
+        eta = (_eta_seconds(job_id, job['total_units'], job['done_units'])
+               if job['status'] in ('queued', 'processing') else None)
+        job['eta_text'] = format_eta(eta)
     return render_template('admin.html', topics=topics, documents=documents, qa_list=qa_list, unanswered=unanswered, resolved=resolved,
-                           pending_faqs=pending_faqs, ai_enabled=bool(os.getenv('GEMINI_API_KEY')),
+                           pending_faqs=pending_faqs, jobs=jobs, stage_labels=PROCESSING_STAGE_LABELS,
+                           has_active_jobs=any(j['status'] in ('queued', 'processing') for j in jobs.values()),
+                           ai_enabled=bool(os.getenv('GEMINI_API_KEY')),
                            supported_languages=SUPPORTED_INTERPRETATION_LANGUAGES)
 
 @app.route('/admin/topic/add', methods=['POST'])
@@ -890,8 +1538,10 @@ def admin_upload_document():
         return redirect(url_for('admin_dashboard'))
     filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
     file.save(filepath)
+    topic_id = request.form.get('topic_id') or get_default_topic_id()
 
-    # --- 1. Extract text (documents directly; audio/video via transcription) ---
+    # --- Audio/video: everything (transcription, moderation, FAQ generation)
+    #     runs in a background job so the request returns immediately. ---
     if ext in AUDIO_VIDEO_EXTENSIONS:
         size_mb = os.path.getsize(filepath) / (1024 * 1024)
         if size_mb > MAX_FILE_API_MEDIA_MB:
@@ -899,15 +1549,30 @@ def admin_upload_document():
             flash(f'Audio/video file is {size_mb:.1f} MB — exceeds the {MAX_FILE_API_MEDIA_MB} MB Gemini limit (2 GB per file). '
                   'Please split or compress the file and upload again.', 'danger')
             return redirect(url_for('admin_dashboard'))
-        content = transcribe_media(filepath)
-        if not content.strip():
-            flash('No speech could be transcribed from this audio/video file. Transcription requires '
-                  'GEMINI_API_KEY to be configured and the file to contain audible speech.', 'warning')
-            content = ''
-    else:
-        content = extract_text(filepath)
+        conn = get_db_connection()
+        cursor = conn.execute('INSERT INTO documents (filename, filepath, content, language) VALUES (?, ?, ?, ?)',
+                              (filename, filepath, '', ''))
+        doc_id = cursor.lastrowid
+        conn.execute("INSERT INTO processing_jobs (doc_id, status, stage, message, topic_id) "
+                     "VALUES (?, 'queued', 'transcribing', 'Waiting to start…', ?)", (doc_id, topic_id))
+        conn.commit()
+        conn.close()
+        start_document_pipeline(doc_id, topic_id)
+        flash('Media uploaded. Transcription and FAQ generation now run in the background — watch the '
+              'processing status in the Documents table (large lectures can take a while).', 'success')
+        return redirect(url_for('admin_dashboard'))
 
-    # --- 2. Language detection (declare what can be interpreted) ---
+    # --- Text documents: extraction, language detection and content moderation
+    #     stay synchronous (they are fast); FAQ generation + embeddings run in
+    #     a background job. ---
+    content = extract_text(filepath)
+    garbled = bool(content.strip()) and is_probably_garbled(content)
+    if garbled and ext == '.pdf':
+        # Don't store the garbage text layer; the background job will read the
+        # pages visually (OCR) instead.
+        content = ''
+
+    # --- Language detection (declare what can be interpreted) ---
     detected = detect_languages(content) if content.strip() else []
     if content.strip() and not detected:
         # Text exists but no known script matched (e.g. Chinese, Arabic, Cyrillic)
@@ -915,7 +1580,7 @@ def admin_upload_document():
     unsupported = [label for label in detected if not is_supported_language(label)]
     language_label = ', '.join(detected) if detected else 'No text detected'
 
-    # --- 3. Offensive / malicious content filter (reject flagged uploads) ---
+    # --- Offensive / malicious content filter (reject flagged uploads) ---
     flagged, reason = content_moderation(content)
     if flagged:
         try:
@@ -926,37 +1591,152 @@ def admin_upload_document():
               'Offensive content is not accepted into the knowledge base.', 'danger')
         return redirect(url_for('admin_dashboard'))
 
-    # --- 4. Store document ---
+    # --- Store document + queue the background processing job ---
     conn = get_db_connection()
     cursor = conn.execute('INSERT INTO documents (filename, filepath, content, language) VALUES (?, ?, ?, ?)',
                           (filename, filepath, content, language_label))
     doc_id = cursor.lastrowid
+    conn.execute("INSERT INTO processing_jobs (doc_id, status, stage, message, topic_id) "
+                 "VALUES (?, 'queued', 'reading', 'Waiting to start…', ?)", (doc_id, topic_id))
     conn.commit()
     conn.close()
-    flash('Document uploaded successfully.', 'success')
+    start_document_pipeline(doc_id, topic_id)
 
-    if not content.strip():
-        flash('No readable text could be extracted from this file, so it cannot be used for FAQ generation, search or AI answers yet.', 'warning')
-        return redirect(url_for('admin_dashboard'))
-
+    if garbled and ext == '.pdf':
+        flash('The text layer of this PDF could not be decoded (legacy fonts). It has been queued for AI '
+              'visual reading (OCR) in the background — watch the processing status in the Documents '
+              'table: it shows progress, an estimated remaining time, and a Cancel button. Read batches '
+              'are cached, so cancelling or resuming never repeats AI work.',
+              'warning')
+    elif garbled:
+        flash('The text extracted from this file looks corrupted/unreadable. It will be stored, but no FAQs '
+              'can be generated from it until a readable version is uploaded.', 'warning')
+    elif not content.strip():
+        flash('No readable text could be extracted from this file yet. The document is stored and the '
+              'background job will attempt to read it.', 'warning')
     if unsupported:
         flash(f'Detected language/script: {language_label}. WARNING: this version can only INTERPRET texts in: '
               f'{", ".join(SUPPORTED_INTERPRETATION_LANGUAGES)}. The "{", ".join(unsupported)}" portion will be '
               'stored but NOT interpreted (no FAQ generation, search or AI answers for it).', 'warning')
     if not os.getenv('GEMINI_API_KEY'):
         flash('GEMINI_API_KEY is not configured: the text was stored, but FAQ generation, semantic search and '
-              'AI answers are disabled until a free Google Gemini key is added to .env. Only keyword search works.', 'warning')
-        return redirect(url_for('admin_dashboard'))
-
-    # --- 5. Verbatim FAQ generation (pending admin review) + chunk embeddings ---
-    topic_id = request.form.get('topic_id') or get_default_topic_id()
-    inserted, rejected = generate_faqs_from_document(doc_id, content, topic_id)
-    embed_document_chunks(doc_id, content)
-    message = f'{inserted} verbatim Q&A entries were generated from this document and are awaiting admin review.'
-    if rejected:
-        message += f' {rejected} generated entries were REJECTED automatically because they were not verbatim quotes of the source.'
-    flash(message, 'success' if inserted else 'info')
+              'AI answers are disabled until a free Google Gemini key is added to .env. Only keyword search works.',
+              'warning')
+    elif content.strip() or (garbled and ext == '.pdf'):
+        flash('Document uploaded. In the background it is being read, turned into verbatim FAQs (for admin '
+              'review) and indexed for search — watch the processing status in the Documents table.', 'success')
     return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/document/reprocess/<int:doc_id>', methods=['POST'])
+@login_required
+def admin_reprocess_document(doc_id):
+    """Resume/re-run background processing for a document (visual OCR, FAQ
+    generation, embeddings). Already-completed chunks are skipped, so this is
+    safe to press after failures, interruptions or quota exhaustion."""
+    conn = get_db_connection()
+    doc = conn.execute('SELECT * FROM documents WHERE id = ?', (doc_id,)).fetchone()
+    job = conn.execute('SELECT * FROM processing_jobs WHERE doc_id = ?', (doc_id,)).fetchone()
+    conn.close()
+    if not doc:
+        flash('Document not found.', 'danger')
+        return redirect(url_for('admin_dashboard'))
+    if job and job['status'] in ('queued', 'processing'):
+        flash('This document is already being processed.', 'info')
+        return redirect(url_for('admin_dashboard'))
+    topic_id = (job['topic_id'] if job and job['topic_id'] else None) or get_default_topic_id()
+    conn = get_db_connection()
+    # A fresh resume: any earlier force-continue decision is forgotten, so the
+    # readability gate applies again unless the admin presses Continue on it.
+    conn.execute("INSERT INTO processing_jobs (doc_id, status, stage, message, topic_id, force_continue) "
+                 "VALUES (?, 'queued', 'reading', 'Resuming processing…', ?, 0) "
+                 "ON CONFLICT(doc_id) DO UPDATE SET status = 'queued', stage = 'reading', "
+                 "message = 'Resuming processing…', topic_id = excluded.topic_id, force_continue = 0, "
+                 'updated_at = CURRENT_TIMESTAMP', (doc_id, topic_id))
+    conn.commit()
+    conn.close()
+    start_document_pipeline(doc_id, topic_id)
+    flash('Document processing resumed in the background; already-completed chunks (and read OCR '
+          'batches) are skipped.', 'success')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/document/cancel/<int:doc_id>', methods=['POST'])
+@login_required
+def admin_cancel_document(doc_id):
+    """Stop a document's background processing (e.g. a long AI visual reading).
+
+    A running job is asked to stop at the next batch/chunk boundary — the AI
+    call already in flight runs to completion, then the worker exits. All
+    completed work is kept (OCR batches are cached, chunk progress is
+    recorded), so Reprocess can resume later. Jobs that are not running are
+    marked cancelled immediately.
+    """
+    conn = get_db_connection()
+    doc = conn.execute('SELECT * FROM documents WHERE id = ?', (doc_id,)).fetchone()
+    job = conn.execute('SELECT * FROM processing_jobs WHERE doc_id = ?', (doc_id,)).fetchone()
+    conn.close()
+    if not doc:
+        flash('Document not found.', 'danger')
+        return redirect(url_for('admin_dashboard'))
+    status = job['status'] if job else None
+    if status in ('queued', 'processing'):
+        event = _cancel_events.setdefault(doc_id, threading.Event())
+        event.set()
+        _job_set(doc_id, message='Cancellation requested — stopping after the current batch…')
+        flash(f'Cancellation requested for "{doc["filename"]}". The worker stops after the AI call '
+              'already in flight; everything read so far is kept, so Reprocess can resume.', 'info')
+    elif status in ('needs_review', 'interrupted', 'failed'):
+        _job_set(doc_id, status='cancelled',
+                 message='Cancelled by admin — no further processing will run.')
+        flash(f'Processing cancelled for "{doc["filename"]}".', 'info')
+    else:
+        flash('This document is not being processed, so there is nothing to cancel.', 'info')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/document/continue/<int:doc_id>', methods=['POST'])
+@login_required
+def admin_continue_document(doc_id):
+    """Resume a job paused at the readability warning ('needs_review'): the
+    admin has seen the warning and decided to process the document anyway."""
+    conn = get_db_connection()
+    doc = conn.execute('SELECT * FROM documents WHERE id = ?', (doc_id,)).fetchone()
+    job = conn.execute('SELECT * FROM processing_jobs WHERE doc_id = ?', (doc_id,)).fetchone()
+    conn.close()
+    if not doc or not job or job['status'] != 'needs_review':
+        flash('This document is not waiting for a readability decision.', 'info')
+        return redirect(url_for('admin_dashboard'))
+    topic_id = job['topic_id'] or get_default_topic_id()
+    conn = get_db_connection()
+    conn.execute("UPDATE processing_jobs SET status = 'queued', stage = 'reading', "
+                 "message = 'Continuing past the readability warning…', force_continue = 1, "
+                 'updated_at = CURRENT_TIMESTAMP WHERE doc_id = ?', (doc_id,))
+    conn.commit()
+    conn.close()
+    start_document_pipeline(doc_id, topic_id)
+    flash('Continuing processing despite the readability warning — watch the Processing Status '
+          'column (you can still Cancel while it runs).', 'success')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/processing_status')
+@login_required
+def admin_processing_status():
+    """JSON snapshot of all document processing jobs (polled by the dashboard)."""
+    conn = get_db_connection()
+    rows = conn.execute('SELECT j.doc_id, j.status, j.stage, j.message, j.total_units, j.done_units, '
+                        'd.filename FROM processing_jobs j JOIN documents d ON d.id = j.doc_id').fetchall()
+    conn.close()
+    snapshot = []
+    for r in rows:
+        running = r['status'] in ('queued', 'processing')
+        eta = _eta_seconds(r['doc_id'], r['total_units'], r['done_units']) if running else None
+        snapshot.append({'doc_id': r['doc_id'], 'status': r['status'], 'stage': r['stage'],
+                         'message': r['message'], 'total': r['total_units'], 'done': r['done_units'],
+                         'eta_seconds': eta, 'eta_text': format_eta(eta),
+                         'filename': r['filename']})
+    return jsonify(snapshot)
 
 @app.route('/admin/document/delete/<int:doc_id>', methods=['POST'])
 @login_required
@@ -968,8 +1748,16 @@ def admin_delete_document(doc_id):
         except: pass
     conn.execute('DELETE FROM documents WHERE id = ?', (doc_id,))
     conn.execute('DELETE FROM chunk_embeddings WHERE doc_id = ?', (doc_id,))
+    conn.execute('DELETE FROM processing_progress WHERE doc_id = ?', (doc_id,))
+    conn.execute('DELETE FROM processing_jobs WHERE doc_id = ?', (doc_id,))
     conn.commit()
     conn.close()
+    # Drop any cached visual-OCR batches and cancel/timing state for this doc.
+    cache = ocr_cache_dir(doc_id)
+    if os.path.isdir(cache):
+        shutil.rmtree(cache, ignore_errors=True)
+    _cancel_events.pop(doc_id, None)
+    _job_timing.pop(doc_id, None)
     flash('Document deleted.', 'success')
     return redirect(url_for('admin_dashboard'))
 
