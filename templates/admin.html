@@ -218,6 +218,14 @@
         .sidebar-link .nav-badge { margin-left: auto; }
         .sidebar-link.active .nav-badge { background: #ffffff; color: var(--primary-navy); }
         .admin-content { min-width: 0; }
+        /* Long filenames wrap onto multiple lines instead of stretching the
+           Documents table (overflow-wrap:anywhere also lets the column
+           shrink below the filename's natural width). */
+        .doc-filename {
+            max-width: 16rem;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
         /* Only the active tab's panel is displayed. */
         .tab-panel { display: none; }
         .tab-panel.active { display: block; }
@@ -515,7 +523,7 @@
                                 {% for d in documents %}
                                     {% set job = jobs.get(d.id) %}
                                     <tr>
-                                        <td><i class="fas fa-file-lines text-secondary me-2"></i>{{ d.filename }}</td>
+                                        <td class="doc-filename"><i class="fas fa-file-lines text-secondary me-2"></i>{{ d.filename }}</td>
                                         <td><span class="badge bg-secondary">{{ d.language or 'Unknown' }}</span></td>
                                         <td><small class="text-muted">{{ d.uploaded_at }}</small></td>
                                         <td class="doc-status" data-doc-id="{{ d.id }}">
@@ -558,7 +566,7 @@
                                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                                 <button type="submit" class="btn btn-sm btn-outline-secondary me-1" title="Reprocess (resume reading / FAQ generation)"><i class="fas fa-rotate"></i></button>
                                             </form>
-                                            <form action="{{ url_for('admin_delete_document', doc_id=d.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete document \'{{ d.filename }}\'? Its generated FAQs, embeddings and cached reading data will also be removed.');">
+                                            <form action="{{ url_for('admin_delete_document', doc_id=d.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete document \'{{ d.filename }}\'? The file and its cached processing data will be removed. Generated FAQs are kept.');">
                                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                                 <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-trash me-1"></i>Delete</button>
                                             </form>

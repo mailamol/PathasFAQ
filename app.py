@@ -1747,30 +1747,25 @@ def admin_delete_document(doc_id):
         try: os.remove(doc['filepath'])
         except: pass
     conn.execute('DELETE FROM documents WHERE id = ?', (doc_id,))
-    # Purge every trace of cached content derived from this document: the
-    # verbatim FAQs generated from it (in any review state) and their
-    # semantic-search embeddings, so nothing orphaned survives in the
-    # Q&A database / Pending FAQ review.
-    derived_qa_ids = [row['id'] for row in conn.execute(
-        'SELECT id FROM qa_database WHERE source_doc_id = ?', (doc_id,)).fetchall()]
-    if derived_qa_ids:
-        conn.executemany('DELETE FROM qa_embeddings WHERE qa_id = ?',
-                         [(qa_id,) for qa_id in derived_qa_ids])
-    conn.execute('DELETE FROM qa_database WHERE source_doc_id = ?', (doc_id,))
+    # Clear the document's processing cache: chunk embeddings, resume
+    # progress and the job row. FAQs/Q&A generated from this document are
+    # KEPT — they are independent knowledge-base entries (source_doc_id is
+    # only provenance), and their embeddings power semantic search.
     conn.execute('DELETE FROM chunk_embeddings WHERE doc_id = ?', (doc_id,))
     conn.execute('DELETE FROM processing_progress WHERE doc_id = ?', (doc_id,))
     conn.execute('DELETE FROM processing_jobs WHERE doc_id = ?', (doc_id,))
     conn.commit()
     conn.close()
-    # Drop any cached visual-OCR batches and cancel/timing state for this doc.
+    # Drop the cached visual-OCR page batches on disk (relevant even for
+    # incomplete/cancelled/interrupted documents) and the in-memory
+    # cancel/timing state.
     cache = ocr_cache_dir(doc_id)
     if os.path.isdir(cache):
         shutil.rmtree(cache, ignore_errors=True)
     _cancel_events.pop(doc_id, None)
     _job_timing.pop(doc_id, None)
-    flash(f'Document deleted along with {len(derived_qa_ids)} generated Q&A '
-          f'entr{"y" if len(derived_qa_ids) == 1 else "ies"}, its embeddings and cached reading data.',
-          'success')
+    flash('Document deleted; its cached processing data was cleared. '
+          'Generated FAQs remain in the Q&A database.', 'success')
     return redirect(url_for('admin_dashboard'))
 
 @app.route('/admin/unanswered/answer/<int:uq_id>', methods=['POST'])
