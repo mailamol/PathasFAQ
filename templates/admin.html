@@ -592,12 +592,19 @@
                     <h2><i class="fas fa-clipboard-check me-2" style="color:#d69e2e;"></i>Pending FAQ Review</h2>
                     <p class="sub">Q&amp;A entries generated from uploaded documents (verbatim source quotes, verified automatically) and AI answers to questions asked by users. Approve, edit or reject each one before it is published.</p>
                 </div>
-                <span class="badge bg-warning text-dark fs-6">{{ pending_faqs|length }} pending</span>
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <div class="input-group input-group-sm" style="max-width: 270px;">
+                        <span class="input-group-text bg-white"><i class="fas fa-magnifying-glass text-muted"></i></span>
+                        <input type="search" class="form-control" placeholder="Search pending FAQs…" aria-label="Search pending FAQs" data-search-target="#pending-faq-list">
+                    </div>
+                    <span class="badge bg-warning text-dark fs-6">{{ pending_faqs|length }} pending</span>
+                </div>
             </div>
             <div class="panel-body">
                 {% if pending_faqs %}
+                    <div id="pending-faq-list">
                     {% for qa in pending_faqs %}
-                        <div class="uq-item">
+                        <div class="uq-item" data-search-item>
                             <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
                                 <div class="flex-grow-1">
                                     <h6 class="fw-bold mb-1">{{ qa.question }}</h6>
@@ -625,6 +632,11 @@
                             </div>
                         </div>
                     {% endfor %}
+                    </div>
+                    <div class="empty-state d-none" data-search-empty>
+                        <i class="fas fa-magnifying-glass d-block"></i>
+                        <p class="mb-0">No pending FAQs match your search.</p>
+                    </div>
                 {% else %}
                     <div class="empty-state">
                         <i class="fas fa-clipboard-check d-block"></i>
@@ -641,12 +653,18 @@
                     <h2><i class="fas fa-database me-2" style="color:var(--accent-blue);"></i>Q&amp;A Database</h2>
                     <p class="sub">Add, review, edit or remove question &amp; answer entries shown on the website.</p>
                 </div>
-                <button class="btn btn-success" data-bs-toggle="modal" data-bs-target="#addQAModal"><i class="fas fa-plus me-1"></i> Add Q&amp;A</button>
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <div class="input-group input-group-sm" style="max-width: 270px;">
+                        <span class="input-group-text bg-white"><i class="fas fa-magnifying-glass text-muted"></i></span>
+                        <input type="search" class="form-control" placeholder="Search Q&amp;A…" aria-label="Search Q&amp;A entries" data-search-target="#qa-table">
+                    </div>
+                    <button class="btn btn-success" data-bs-toggle="modal" data-bs-target="#addQAModal"><i class="fas fa-plus me-1"></i> Add Q&amp;A</button>
+                </div>
             </div>
             <div class="panel-body">
                 {% if qa_list %}
                     <div class="table-responsive">
-                        <table class="table table-hover align-middle mb-0">
+                        <table class="table table-hover align-middle mb-0" id="qa-table">
                             <thead class="table-light">
                                 <tr>
                                     <th style="width:18%;">Topic</th>
@@ -657,7 +675,7 @@
                             </thead>
                             <tbody>
                                 {% for qa in qa_list %}
-                                    <tr>
+                                    <tr data-search-item>
                                         <td><span class="badge bg-primary">{{ qa.topic_name or '—' }}</span></td>
                                         <td class="fw-bold">{{ qa.question }}
                                             {% if qa.review_status == 'pending' %}
@@ -681,6 +699,10 @@
                                 {% endfor %}
                             </tbody>
                         </table>
+                    </div>
+                    <div class="empty-state d-none" data-search-empty>
+                        <i class="fas fa-magnifying-glass d-block"></i>
+                        <p class="mb-0">No Q&amp;A entries match your search.</p>
                     </div>
                 {% else %}
                     <div class="empty-state">
@@ -907,6 +929,27 @@
                         : DEFAULT_TAB;
             activate(initial, false);
         })();
+
+        // Section search boxes (Pending FAQs, Q&A): instantly filter the
+        // rendered items/rows by text; shows a "no matches" state when the
+        // filter matches nothing. Purely client-side — no server round-trip.
+        document.querySelectorAll('[data-search-target]').forEach(function (input) {
+            var container = document.querySelector(input.getAttribute('data-search-target'));
+            if (!container) return;
+            var section = input.closest('section');
+            var emptyMsg = section ? section.querySelector('[data-search-empty]') : null;
+            input.addEventListener('input', function () {
+                var term = input.value.trim().toLowerCase();
+                var items = container.querySelectorAll('[data-search-item]');
+                var visible = 0;
+                items.forEach(function (item) {
+                    var match = !term || item.textContent.toLowerCase().indexOf(term) !== -1;
+                    item.classList.toggle('d-none', !match);
+                    if (match) visible += 1;
+                });
+                if (emptyMsg) emptyMsg.classList.toggle('d-none', !(term && visible === 0));
+            });
+        });
 
         // Show progress feedback while a (possibly large) document/media upload runs.
         (function () {
