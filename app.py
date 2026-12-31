@@ -1747,6 +1747,16 @@ def admin_delete_document(doc_id):
         try: os.remove(doc['filepath'])
         except: pass
     conn.execute('DELETE FROM documents WHERE id = ?', (doc_id,))
+    # Purge every trace of cached content derived from this document: the
+    # verbatim FAQs generated from it (in any review state) and their
+    # semantic-search embeddings, so nothing orphaned survives in the
+    # Q&A database / Pending FAQ review.
+    derived_qa_ids = [row['id'] for row in conn.execute(
+        'SELECT id FROM qa_database WHERE source_doc_id = ?', (doc_id,)).fetchall()]
+    if derived_qa_ids:
+        conn.executemany('DELETE FROM qa_embeddings WHERE qa_id = ?',
+                         [(qa_id,) for qa_id in derived_qa_ids])
+    conn.execute('DELETE FROM qa_database WHERE source_doc_id = ?', (doc_id,))
     conn.execute('DELETE FROM chunk_embeddings WHERE doc_id = ?', (doc_id,))
     conn.execute('DELETE FROM processing_progress WHERE doc_id = ?', (doc_id,))
     conn.execute('DELETE FROM processing_jobs WHERE doc_id = ?', (doc_id,))
@@ -1758,7 +1768,9 @@ def admin_delete_document(doc_id):
         shutil.rmtree(cache, ignore_errors=True)
     _cancel_events.pop(doc_id, None)
     _job_timing.pop(doc_id, None)
-    flash('Document deleted.', 'success')
+    flash(f'Document deleted along with {len(derived_qa_ids)} generated Q&A '
+          f'entr{"y" if len(derived_qa_ids) == 1 else "ies"}, its embeddings and cached reading data.',
+          'success')
     return redirect(url_for('admin_dashboard'))
 
 @app.route('/admin/unanswered/answer/<int:uq_id>', methods=['POST'])
