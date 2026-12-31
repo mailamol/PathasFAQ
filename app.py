@@ -126,7 +126,30 @@ def init_db():
     if conn.execute('SELECT COUNT(*) as cnt FROM topics').fetchone()['cnt'] == 0:
         for t in ['Tattva (Ontology)', 'Tantra (Epistemology)', 'Pramana (Valid Means of Knowledge)', 'Bhakti & Sadhana', 'General Principles']:
             conn.execute('INSERT OR IGNORE INTO topics (name) VALUES (?)', (t,))
-            
+
+    # Migration: AI-suggested answers used to be stored inside
+    # unanswered_questions, which left those questions stuck in the
+    # Unanswered list even though the site had already answered them.
+    # Move such pending suggestions into the Pending FAQ review queue.
+    # (get_default_topic_id is not available yet at this point, so the
+    # default topic is looked up inline.)
+    suggested = conn.execute(
+        "SELECT * FROM unanswered_questions "
+        "WHERE status = 'pending' AND answer IS NOT NULL AND TRIM(answer) != ''").fetchall()
+    if suggested:
+        default_topic = (conn.execute("SELECT id FROM topics WHERE name = 'General Principles'").fetchone()
+                         or conn.execute('SELECT id FROM topics ORDER BY id LIMIT 1').fetchone())
+        fallback_topic_id = default_topic['id'] if default_topic else None
+        for row in suggested:
+            conn.execute(
+                'INSERT INTO qa_database (topic_id, question, answer, review_status, generated) '
+                "VALUES (?, ?, ?, 'pending', 1)",
+                (row['topic_id'] if row['topic_id'] else fallback_topic_id,
+                 row['question'], row['answer']))
+        conn.execute(
+            "DELETE FROM unanswered_questions "
+            "WHERE status = 'pending' AND answer IS NOT NULL AND TRIM(answer) != ''")
+
     conn.commit()
     conn.close()
 
@@ -1436,8 +1459,15 @@ def index():
             t_id = selected_topic if selected_topic else get_default_topic_id()
             if generated_answer:
                 ai_answer = generated_answer
-                # Never auto-publish: queue with the AI suggestion for admin review
-                conn.execute('INSERT INTO unanswered_questions (topic_id, question, answer) VALUES (?, ?, ?)', (t_id, query, generated_answer))
+                # The question HAS been answered (from the uploaded sources),
+                # so it must not sit in the Unanswered list. Never
+                # auto-publish: queue the AI-suggested answer in the Pending
+                # FAQ review section where the admin can approve, edit or
+                # reject it before it goes live.
+                conn.execute(
+                    'INSERT INTO qa_database (topic_id, question, answer, verbatim_quote, review_status, generated) '
+                    "VALUES (?, ?, ?, ?, 'pending', 1)",
+                    (t_id, query, generated_answer, generated_answer))
             else:
                 conn.execute('INSERT INTO unanswered_questions (topic_id, question) VALUES (?, ?)', (t_id, query))
                 unanswered_message = ("We could not find or interpret an answer to this question from the available texts. "
