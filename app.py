@@ -59,6 +59,10 @@ def init_db():
     conn.execute('CREATE TABLE IF NOT EXISTS qa_database (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, question TEXT NOT NULL, answer TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)')
     conn.execute('CREATE TABLE IF NOT EXISTS unanswered_questions (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, question TEXT NOT NULL, status TEXT DEFAULT \'pending\', answer TEXT, resolved_at TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)')
     conn.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL)')
+    # Admin self-feedback: improvement suggestions and bug reports for the website
+    conn.execute("CREATE TABLE IF NOT EXISTS suggestions (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                 "kind TEXT NOT NULL DEFAULT 'suggestion', title TEXT NOT NULL, details TEXT, "
+                 "status TEXT NOT NULL DEFAULT 'open', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
 
     # Lightweight migration: older databases may lack the answer/resolved_at columns
     uq_columns = [row['name'] for row in conn.execute('PRAGMA table_info(unanswered_questions)').fetchall()]
@@ -1514,6 +1518,9 @@ def admin_dashboard():
     unanswered = conn.execute('SELECT uq.*, t.name as topic_name FROM unanswered_questions uq LEFT JOIN topics t ON uq.topic_id = t.id WHERE uq.status = \'pending\' ORDER BY uq.created_at DESC').fetchall()
     resolved = conn.execute('SELECT uq.*, t.name as topic_name FROM unanswered_questions uq LEFT JOIN topics t ON uq.topic_id = t.id WHERE uq.status = \'resolved\' ORDER BY COALESCE(uq.resolved_at, uq.created_at) DESC').fetchall()
     pending_faqs = conn.execute("SELECT qa.*, t.name as topic_name FROM qa_database qa LEFT JOIN topics t ON qa.topic_id = t.id WHERE qa.review_status = 'pending' ORDER BY qa.id DESC").fetchall()
+    # Open items first, then newest first.
+    suggestions = conn.execute("SELECT * FROM suggestions ORDER BY CASE WHEN status = 'fixed' THEN 1 ELSE 0 END, created_at DESC, id DESC").fetchall()
+    open_suggestion_count = sum(1 for s in suggestions if s['status'] == 'open')
     jobs = {row['doc_id']: dict(row) for row in conn.execute('SELECT * FROM processing_jobs').fetchall()}
     conn.close()
     # Attach a human-readable remaining-time estimate to running jobs.
@@ -1525,6 +1532,7 @@ def admin_dashboard():
                            pending_faqs=pending_faqs, jobs=jobs, stage_labels=PROCESSING_STAGE_LABELS,
                            has_active_jobs=any(j['status'] in ('queued', 'processing') for j in jobs.values()),
                            ai_enabled=bool(os.getenv('GEMINI_API_KEY')),
+                           suggestions=suggestions, open_suggestion_count=open_suggestion_count,
                            supported_languages=SUPPORTED_INTERPRETATION_LANGUAGES)
 
 @app.route('/admin/topic/add', methods=['POST'])
@@ -1944,6 +1952,73 @@ def admin_change_password():
         flash('Current password incorrect.', 'danger')
     conn.close()
     return redirect(url_for('admin_dashboard'))
+
+# ---------------------------------------------------------------------------
+# Suggestions / Bugs — the admin's own feedback list for the website
+# ---------------------------------------------------------------------------
+
+@app.route('/admin/suggestion/add', methods=['POST'])
+@login_required
+def admin_add_suggestion():
+    kind = request.form.get('kind', 'suggestion')
+    title = request.form.get('title', '').strip()
+    details = request.form.get('details', '').strip()
+    if title:
+        if kind not in ('suggestion', 'bug'):
+            kind = 'suggestion'
+        conn = get_db_connection()
+        conn.execute('INSERT INTO suggestions (kind, title, details) VALUES (?, ?, ?)', (kind, title, details))
+        conn.commit()
+        conn.close()
+        flash('Suggestion/Bug submitted.', 'success')
+    else:
+        flash('A title is required for a suggestion/bug.', 'warning')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/suggestion/edit/<int:sid>', methods=['POST'])
+@login_required
+def admin_edit_suggestion(sid):
+    kind = request.form.get('kind', 'suggestion')
+    title = request.form.get('title', '').strip()
+    details = request.form.get('details', '').strip()
+    if not title:
+        flash('A title is required for a suggestion/bug.', 'warning')
+        return redirect(url_for('admin_dashboard'))
+    if kind not in ('suggestion', 'bug'):
+        kind = 'suggestion'
+    conn = get_db_connection()
+    conn.execute('UPDATE suggestions SET kind = ?, title = ?, details = ? WHERE id = ?', (kind, title, details, sid))
+    conn.commit()
+    conn.close()
+    flash('Suggestion/Bug updated.', 'success')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/suggestion/status/<int:sid>', methods=['POST'])
+@login_required
+def admin_toggle_suggestion_status(sid):
+    conn = get_db_connection()
+    row = conn.execute('SELECT status FROM suggestions WHERE id = ?', (sid,)).fetchone()
+    if row:
+        new_status = 'fixed' if row['status'] == 'open' else 'open'
+        conn.execute('UPDATE suggestions SET status = ? WHERE id = ?', (new_status, sid))
+        conn.commit()
+        flash('Marked as ' + new_status + '.', 'info')
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/suggestion/delete/<int:sid>', methods=['POST'])
+@login_required
+def admin_delete_suggestion(sid):
+    conn = get_db_connection()
+    conn.execute('DELETE FROM suggestions WHERE id = ?', (sid,))
+    conn.commit()
+    conn.close()
+    flash('Suggestion/Bug deleted.', 'info')
+    return redirect(url_for('admin_dashboard'))
+
 
 if __name__ == '__main__':
     app.run(debug=True, port=5001)

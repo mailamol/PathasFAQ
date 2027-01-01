@@ -280,6 +280,7 @@
             <a href="#qa-section" class="sidebar-link" data-tab="qa-section"><i class="fas fa-database"></i>Q&amp;A</a>
             <a href="#settings-section" class="sidebar-link" data-tab="settings-section"><i class="fas fa-sliders"></i>Settings</a>
             <a href="#security-section" class="sidebar-link" data-tab="security-section"><i class="fas fa-key"></i>Password</a>
+            <a href="#suggestions-section" class="sidebar-link" data-tab="suggestions-section"><i class="fas fa-lightbulb"></i>Suggestions/Bugs{% if open_suggestion_count %}<span class="nav-badge">{{ open_suggestion_count }}</span>{% endif %}</a>
         </aside>
 
         <div class="admin-content">
@@ -765,6 +766,69 @@
             </div>
         </section>
 
+        <!-- ===== Suggestions / Bugs ===== -->
+        <section id="suggestions-section" class="panel section-anchor tab-panel">
+            <div class="panel-head">
+                <div>
+                    <h2><i class="fas fa-lightbulb me-2" style="color:#d69e2e;"></i>Suggestions / Bugs</h2>
+                    <p class="sub">Your own list of improvement ideas and bugs for the website. Mark an item as fixed once it is resolved, edit it, or delete it.</p>
+                </div>
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <span class="badge bg-warning text-dark fs-6">{{ open_suggestion_count }} open</span>
+                    <button class="btn btn-success" data-bs-toggle="modal" data-bs-target="#addSuggestionModal"><i class="fas fa-plus me-1"></i> Add</button>
+                </div>
+            </div>
+            <div class="panel-body">
+                {% if suggestions %}
+                    {% for sg in suggestions %}
+                        <div class="uq-item{% if sg.status == 'fixed' %} uq-resolved{% endif %}">
+                            <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
+                                <div class="flex-grow-1">
+                                    <h6 class="fw-bold mb-1{% if sg.status == 'fixed' %} text-decoration-line-through text-muted{% endif %}">{{ sg.title }}</h6>
+                                    <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
+                                        {% if sg.kind == 'bug' %}
+                                            <span class="badge bg-danger"><i class="fas fa-bug me-1"></i>Bug</span>
+                                        {% else %}
+                                            <span class="badge bg-info text-dark"><i class="fas fa-lightbulb me-1"></i>Suggestion</span>
+                                        {% endif %}
+                                        {% if sg.status == 'fixed' %}
+                                            <span class="badge bg-success"><i class="fas fa-check me-1"></i>Fixed</span>
+                                        {% else %}
+                                            <span class="badge bg-warning text-dark">Open</span>
+                                        {% endif %}
+                                        <small class="text-muted"><i class="far fa-clock me-1"></i>{{ sg.created_at }}</small>
+                                    </div>
+                                    {% if sg.details %}
+                                        <div class="resolved-answer">{{ sg.details }}</div>
+                                    {% endif %}
+                                </div>
+                                <div class="d-flex gap-2 flex-wrap">
+                                    <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#editSuggestionModal{{ sg.id }}" title="Edit"><i class="fas fa-pen me-1"></i>Edit</button>
+                                    <form action="{{ url_for('admin_toggle_suggestion_status', sid=sg.id) }}" method="POST">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                        {% if sg.status == 'open' %}
+                                            <button type="submit" class="btn btn-sm btn-outline-success" title="Mark as fixed"><i class="fas fa-check me-1"></i>Fixed</button>
+                                        {% else %}
+                                            <button type="submit" class="btn btn-sm btn-outline-secondary" title="Reopen"><i class="fas fa-rotate-left me-1"></i>Reopen</button>
+                                        {% endif %}
+                                    </form>
+                                    <form action="{{ url_for('admin_delete_suggestion', sid=sg.id) }}" method="POST" onsubmit="return confirm('Delete this {{ sg.kind }}: \'{{ sg.title }}\'?');">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete"><i class="fas fa-trash"></i></button>
+                                    </form>
+                                </div>
+                            </div>
+                        </div>
+                    {% endfor %}
+                {% else %}
+                    <div class="empty-state">
+                        <i class="fas fa-lightbulb d-block"></i>
+                        <p class="mb-0">No suggestions or bugs recorded yet. Use the Add button to track improvements for the website.</p>
+                    </div>
+                {% endif %}
+            </div>
+        </section>
+
         </div><!-- /.admin-content -->
 
     </main>
@@ -877,6 +941,80 @@
                             <div class="mb-3">
                                 <label class="form-label fw-semibold">Answer</label>
                                 <textarea name="answer" class="form-control" rows="6" required>{{ qa.answer }}</textarea>
+                            </div>
+                        </div>
+                        <div class="modal-footer">
+                            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                            <button type="submit" class="btn btn-primary"><i class="fas fa-check me-1"></i> Save Changes</button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    {% endfor %}
+
+    <!-- ===== Add Suggestion/Bug Modal ===== -->
+    <div class="modal fade" id="addSuggestionModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <form action="{{ url_for('admin_add_suggestion') }}" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <div class="modal-header">
+                        <h5 class="modal-title fw-bold"><i class="fas fa-lightbulb me-2"></i>New Suggestion / Bug</h5>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="mb-3">
+                            <label class="form-label fw-semibold">Type</label>
+                            <select name="kind" class="form-select">
+                                <option value="suggestion">Suggestion (improvement)</option>
+                                <option value="bug">Bug (something broken)</option>
+                            </select>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label fw-semibold">Title</label>
+                            <input type="text" name="title" class="form-control" required maxlength="200" placeholder="Short summary">
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label fw-semibold">Details</label>
+                            <textarea name="details" class="form-control" rows="4" placeholder="Description, steps to reproduce, expected behaviour…"></textarea>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-success"><i class="fas fa-plus me-1"></i> Submit</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== Edit Suggestion/Bug Modals ===== -->
+    {% for sg in suggestions %}
+        <div class="modal fade" id="editSuggestionModal{{ sg.id }}" tabindex="-1" aria-hidden="true">
+            <div class="modal-dialog">
+                <div class="modal-content">
+                    <form action="{{ url_for('admin_edit_suggestion', sid=sg.id) }}" method="POST">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <div class="modal-header">
+                            <h5 class="modal-title fw-bold"><i class="fas fa-pen me-2"></i>Edit Suggestion / Bug</h5>
+                            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                        </div>
+                        <div class="modal-body">
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold">Type</label>
+                                <select name="kind" class="form-select">
+                                    <option value="suggestion" {% if sg.kind == 'suggestion' %}selected{% endif %}>Suggestion (improvement)</option>
+                                    <option value="bug" {% if sg.kind == 'bug' %}selected{% endif %}>Bug (something broken)</option>
+                                </select>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold">Title</label>
+                                <input type="text" name="title" class="form-control" value="{{ sg.title }}" required maxlength="200">
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold">Details</label>
+                                <textarea name="details" class="form-control" rows="4">{{ sg.details or '' }}</textarea>
                             </div>
                         </div>
                         <div class="modal-footer">
