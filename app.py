@@ -939,6 +939,12 @@ def cosine_similarity(a, b):
 
 SEMANTIC_THRESHOLD = 0.30
 SEMANTIC_TOP_K = 5
+# Retrieval-augmented answering: passages gathered per question (embedding +
+# keyword retrieval merged) and the minimum similarity accepted for RAG.
+# Lower than SEMANTIC_THRESHOLD on purpose — answering is best-effort but
+# every answer still goes through admin review before publishing.
+RAG_MAX_PASSAGES = int(os.getenv('RAG_MAX_PASSAGES', '8'))
+RAG_MIN_SIMILARITY = 0.10
 
 
 def semantic_search(query, topic_id=None, limit=SEMANTIC_TOP_K):
@@ -1014,13 +1020,35 @@ RAG_SYSTEM_PROMPT = (
     'You are a scholarly assistant for Madhwa philosophy (Dvaita Vedanta). '
     'You answer user questions using ONLY the SOURCE PASSAGES provided by the user.\n'
     'ABSOLUTE RULES:\n'
-    '1. Base your answer STRICTLY on what the source passages literally say. '
-    'Never add your own knowledge, logic, conclusions, or interpretation.\n'
-    '2. Quote the source text VERBATIM (in its original language) wherever you state a fact.\n'
-    '3. If the source passages do not clearly contain the answer, reply with exactly: CANNOT_INTERPRET\n'
-    '4. Never guess, generalize, or stitch passages together into a conclusion the text does not state.\n'
-    '5. The source passages may be in Kannada or Sanskrit (Devanagari): always quote them in their '
-    'original script and never translate or romanize a quote.'
+    '1. Base your answer STRICTLY on what the source passages state. You MAY combine '
+    'statements from different passages, and you MAY answer a question that is phrased '
+    'differently from the text — but ONLY when the passages explicitly state the fact. '
+    'Never add outside knowledge, guesses, generalizations, or your own interpretation.\n'
+    '2. A relationship the text states explicitly counts as stated: e.g. if a passage says '
+    '"X is the son of Y", that answers "Who is the father of X?"; if it says a deity is '
+    'married to / an incarnation of / a disciple of someone, that answers the matching '
+    'question. Do NOT infer anything the text does not state.\n'
+    '3. After your answer, quote the exact supporting source text VERBATIM under a line '
+    'reading "Source:". Quote in the original language/script of the passages.\n'
+    '4. The passages may be in Kannada, Sanskrit (Devanagari) or another language, and the '
+    'question may be in English or romanized: match them by MEANING (e.g. a romanized '
+    '"yaaru" asks the same as the Kannada question word ಯಾರು), but never translate, '
+    'transliterate or romanize a QUOTE.\n'
+    '5. If the source passages genuinely do not contain the information needed, reply with '
+    'exactly: CANNOT_INTERPRET'
+)
+
+# Language-only helper used for the second-chance retrieval retry: it never
+# touches the book content, it only produces search terms (e.g. native-script
+# equivalents of romanized words) so retrieval can find relevant passages.
+QUERY_EXPANSION_PROMPT = (
+    'You help retrieve passages from books written in Kannada and Sanskrit. '
+    'Given a user question (possibly romanized/transliterated, e.g. "Sarvottama yaaru"), '
+    'list up to 6 short search terms or alternative phrasings likely to appear in such '
+    'texts when this topic is discussed — include native-script equivalents '
+    '(Kannada/Devanagari) for romanized words and key terms in the question. '
+    'This is a language task ONLY: do NOT answer the question, do not add any book '
+    'content, and do not explain. Respond with ONLY the terms, one per line.'
 )
 
 
@@ -1410,35 +1438,124 @@ def run_document_pipeline(doc_id, topic_id):
         set_job(status='failed', message=f'Processing failed: {e}')
 
 
+def _strip_punctuation(word):
+    return word.strip('.,!?;:"\'()[]{}…—–')
+
+
+def _embed_passages(conn, query_embedding, limit):
+    """Chunks ranked by embedding similarity to the given vector."""
+    if not query_embedding:
+        return []
+    rows = conn.execute('SELECT chunk_text, embedding FROM chunk_embeddings').fetchall()
+    scored = []
+    for row in rows:
+        try:
+            score = cosine_similarity(query_embedding, json.loads(row['embedding']))
+        except (ValueError, TypeError):
+            continue
+        scored.append((score, row['chunk_text']))
+    scored.sort(key=lambda item: -item[0])
+    return [text for score, text in scored[:limit] if score > RAG_MIN_SIMILARITY]
+
+
+def _keyword_passages(conn, terms, limit=4):
+    """Keyword-overlap retrieval over stored chunks (script-sensitive by
+    nature — it complements embeddings, which handle cross-script cases).
+    Falls back to raw document content when no chunks are indexed."""
+    terms = [_strip_punctuation(t).lower() for t in terms if t and _strip_punctuation(t)]
+    if not terms:
+        return []
+    rows = conn.execute('SELECT chunk_text FROM chunk_embeddings WHERE chunk_text IS NOT NULL').fetchall()
+    scored = []
+    for row in rows:
+        text = row['chunk_text'] or ''
+        lowered = text.lower()
+        overlap = sum(1 for term in terms if term in lowered)
+        if overlap:
+            scored.append((overlap, text))
+    scored.sort(key=lambda item: -item[0])
+    passages = [text for _overlap, text in scored[:limit]]
+    if not passages:
+        docs = conn.execute('SELECT content FROM documents WHERE content IS NOT NULL AND content != ""').fetchall()
+        corpus = '\n\n'.join(d['content'] for d in docs)
+        for paragraph in corpus.split('\n\n'):
+            if len(passages) >= limit:
+                break
+            lowered = paragraph.lower()
+            if any(term in lowered for term in terms):
+                passages.append(paragraph.strip())
+    return passages
+
+
+def _retrieve_passages(conn, query):
+    """Hybrid retrieval for RAG: embedding similarity first, then keyword
+    overlap, merged and deduplicated up to RAG_MAX_PASSAGES."""
+    passages = _embed_passages(conn, get_embedding(query), SEMANTIC_TOP_K + 1)
+    if len(passages) < RAG_MAX_PASSAGES:
+        for text in _keyword_passages(conn, query.lower().split()):
+            if text not in passages:
+                passages.append(text)
+            if len(passages) >= RAG_MAX_PASSAGES:
+                break
+    return passages[:RAG_MAX_PASSAGES]
+
+
+def _ask_rag(query, passages):
+    """One grounded answering attempt over the given passages."""
+    context = '\n\n---\n\n'.join(passages)
+    return gemini_generate(
+        f'SOURCE PASSAGES:\n"""\n{context}\n"""\n\nQUESTION: {query}',
+        RAG_SYSTEM_PROMPT,
+        max_output_tokens=2048)
+
+
+def _valid_answer(answer):
+    return bool(answer) and 'CANNOT_INTERPRET' not in answer and len(answer.strip()) >= 10
+
+
 def generate_ai_answer(query, topic_id):
     """Answer a user question via retrieval-augmented generation.
 
-    Retrieval is embedding-based over stored document chunks when available.
-    The model may ONLY answer from the retrieved passages, quoting them
-    verbatim, and must refuse with CANNOT_INTERPRET when the sources do not
-    cover the question. Falls back to a keyword-overlap heuristic when no
-    embeddings exist (e.g. no API key configured).
+    Best effort, but strictly grounded: the model may only use retrieved
+    passages, may combine passages and answer differently-phrased questions
+    when the text explicitly states the fact, and must quote its sources.
+    On a first miss/refusal it retries ONCE with expanded search terms (a
+    language-only task — e.g. native-script equivalents of romanized words
+    like "Sarvottama yaaru" -> "ಸರ್ವೋತ್ತಮ") so relevant passages written in
+    Kannada/Devanagari are not missed. When the material genuinely does not
+    cover the question it returns None, and the question follows the normal
+    unanswered -> admin-review flow.
+
+    With no API key (or nothing retrievable) it falls back to a naive
+    keyword-overlap heuristic over raw document content.
     """
     api_key = os.getenv('GEMINI_API_KEY')
     conn = get_db_connection()
-    passages = []
-    if api_key:
-        query_embedding = get_embedding(query)
-        if query_embedding:
-            rows = conn.execute('SELECT chunk_text, embedding FROM chunk_embeddings').fetchall()
-            scored = []
-            for row in rows:
-                try:
-                    score = cosine_similarity(query_embedding, json.loads(row['embedding']))
-                except (ValueError, TypeError):
-                    continue
-                scored.append((score, row['chunk_text']))
-            scored.sort(key=lambda item: -item[0])
-            passages = [text for score, text in scored[:SEMANTIC_TOP_K] if score > 0.15]
-    if not passages:
-        # Fallback when embeddings are unavailable: keyword overlap over raw content.
+    try:
+        if api_key:
+            passages = _retrieve_passages(conn, query)
+            answer = _ask_rag(query, passages) if passages else None
+            if _valid_answer(answer):
+                return answer
+            # Second chance: ask for alternative search terms (language only,
+            # no book content) and retrieve again before giving up.
+            expansion = gemini_generate(f'QUESTION: {query}', QUERY_EXPANSION_PROMPT,
+                                        max_output_tokens=256)
+            terms = [line.strip() for line in (expansion or '').splitlines() if line.strip()]
+            extra = []
+            if terms:
+                extra.extend(_embed_passages(conn, get_embedding(terms[0]), SEMANTIC_TOP_K))
+                for text in _keyword_passages(conn, terms):
+                    if text not in extra:
+                        extra.append(text)
+            new_passages = [text for text in extra if text not in passages][:RAG_MAX_PASSAGES]
+            if new_passages:
+                answer = _ask_rag(query, new_passages)
+                if _valid_answer(answer):
+                    return answer
+            return None
+        # Offline / no-embedding fallback: keyword overlap over raw content.
         docs = conn.execute('SELECT content FROM documents WHERE content IS NOT NULL AND content != ""').fetchall()
-        conn.close()
         doc_corpus = "\n\n".join([d['content'] for d in docs])
         if not doc_corpus:
             return None
@@ -1451,15 +1568,8 @@ def generate_ai_answer(query, topic_id):
                 max_overlap = overlap
                 best_match = paragraph.strip()
         return f"Based on the uploaded documents: {best_match}" if best_match else None
-    conn.close()
-    context = '\n\n---\n\n'.join(passages)
-    answer = gemini_generate(
-        f'SOURCE PASSAGES:\n"""\n{context}\n"""\n\nQUESTION: {query}',
-        RAG_SYSTEM_PROMPT,
-        max_output_tokens=2048)
-    if not answer or 'CANNOT_INTERPRET' in answer or len(answer) < 10:
-        return None
-    return answer
+    finally:
+        conn.close()
 
 @app.route('/')
 def index():
