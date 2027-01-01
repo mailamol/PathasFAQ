@@ -112,7 +112,7 @@ def init_db():
     
     default_settings = {
         'website_name': 'PathasFAQ',
-        'tagline': 'Your Trusted Knowledge Base for Madhava Philosophy'
+        'tagline': 'Your Trusted Knowledge Base for Madhwa Philosophy'
     }
     for k, v in default_settings.items():
         if not conn.execute('SELECT * FROM settings WHERE key = ?', (k,)).fetchone():
@@ -962,7 +962,7 @@ def embed_qa_entry(qa_id):
 
 
 FAQ_SYSTEM_PROMPT = (
-    'You are a precise text analyst building a knowledge base about Madhava philosophy (Dvaita Vedanta).\n'
+    'You are a precise text analyst building a knowledge base about Madhwa philosophy (Dvaita Vedanta).\n'
     'Extract question-and-answer pairs from the SOURCE TEXT given by the user.\n'
     'ABSOLUTE RULES:\n'
     '1. Every ANSWER must be copied VERBATIM, word-for-word, from the SOURCE TEXT. '
@@ -978,7 +978,7 @@ FAQ_SYSTEM_PROMPT = (
 )
 
 RAG_SYSTEM_PROMPT = (
-    'You are a scholarly assistant for Madhava philosophy (Dvaita Vedanta). '
+    'You are a scholarly assistant for Madhwa philosophy (Dvaita Vedanta). '
     'You answer user questions using ONLY the SOURCE PASSAGES provided by the user.\n'
     'ABSOLUTE RULES:\n'
     '1. Base your answer STRICTLY on what the source passages literally say. '
