@@ -375,7 +375,13 @@
                                     <h6 class="fw-bold mb-1">{{ uq.question }}</h6>
                                     <div class="d-flex align-items-center gap-2 flex-wrap">
                                         <span class="badge bg-secondary">{{ uq.topic_name or 'General / Unspecified' }}</span>
+                                        {% if uq.ask_count and uq.ask_count > 1 %}
+                                            <span class="badge bg-primary" title="This question has been asked {{ uq.ask_count }} times"><i class="fas fa-repeat me-1"></i>Asked {{ uq.ask_count }} times</span>
+                                        {% endif %}
                                         <small class="text-muted"><i class="far fa-clock me-1"></i>{{ uq.created_at }}</small>
+                                        {% if uq.last_asked_at %}
+                                            <small class="text-muted"><i class="fas fa-rotate me-1"></i>Last asked: {{ uq.last_asked_at }}</small>
+                                        {% endif %}
                                     </div>
                                 </div>
                                 <div class="d-flex gap-2">
@@ -415,6 +421,9 @@
                                     <h6 class="fw-bold mb-1">{{ uq.question }}</h6>
                                     <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
                                         <span class="badge bg-secondary">{{ uq.topic_name or 'General / Unspecified' }}</span>
+                                        {% if uq.ask_count and uq.ask_count > 1 %}
+                                            <span class="badge bg-primary" title="This question was asked {{ uq.ask_count }} times before it was answered"><i class="fas fa-repeat me-1"></i>Asked {{ uq.ask_count }} times</span>
+                                        {% endif %}
                                         <small class="text-muted"><i class="far fa-clock me-1"></i>Asked: {{ uq.created_at }}</small>
                                         {% if uq.resolved_at %}
                                             <small class="text-success"><i class="fas fa-check me-1"></i>Resolved: {{ uq.resolved_at }}</small>

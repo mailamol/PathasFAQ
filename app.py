@@ -51,6 +51,14 @@ def get_db_connection():
     conn.row_factory = sqlite3.Row
     return conn
 
+
+def normalize_question(text):
+    """Canonical form used to recognize the same question asked repeatedly
+    (case-insensitive, collapses runs of whitespace). Used both for the
+    duplicate-merge migration in init_db and for deduplicating asks at
+    request time, so the two always agree."""
+    return ' '.join((text or '').split()).lower()
+
 def init_db():
     conn = get_db_connection()
     conn.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
@@ -70,6 +78,27 @@ def init_db():
         conn.execute('ALTER TABLE unanswered_questions ADD COLUMN answer TEXT')
     if 'resolved_at' not in uq_columns:
         conn.execute('ALTER TABLE unanswered_questions ADD COLUMN resolved_at TIMESTAMP')
+    # Repeated asks of the same question increment a counter on the existing
+    # pending entry instead of creating duplicates for the admin.
+    if 'ask_count' not in uq_columns:
+        conn.execute('ALTER TABLE unanswered_questions ADD COLUMN ask_count INTEGER DEFAULT 1')
+    if 'last_asked_at' not in uq_columns:
+        conn.execute('ALTER TABLE unanswered_questions ADD COLUMN last_asked_at TIMESTAMP')
+    conn.execute('UPDATE unanswered_questions SET ask_count = 1 WHERE ask_count IS NULL')
+    # Merge pre-existing duplicate pending questions (same text under
+    # normalize_question) into the oldest row with a summed ask count.
+    pending_rows = conn.execute(
+        "SELECT id, question, ask_count FROM unanswered_questions WHERE status = 'pending' ORDER BY id").fetchall()
+    ask_groups = {}
+    for row in pending_rows:
+        ask_groups.setdefault(normalize_question(row['question']), []).append(row)
+    for group in ask_groups.values():
+        if len(group) > 1:
+            keep = group[0]  # oldest entry (rows are ordered by id)
+            total_asks = sum((row['ask_count'] or 1) for row in group)
+            conn.execute('UPDATE unanswered_questions SET ask_count = ? WHERE id = ?', (total_asks, keep['id']))
+            for row in group[1:]:
+                conn.execute('DELETE FROM unanswered_questions WHERE id = ?', (row['id'],))
 
     # Migration: qa_database gains provenance + review columns
     qa_columns = [row['name'] for row in conn.execute('PRAGMA table_info(qa_database)').fetchall()]
@@ -1461,19 +1490,39 @@ def index():
             generated_answer = generate_ai_answer(query, selected_topic)
             conn = get_db_connection()
             t_id = selected_topic if selected_topic else get_default_topic_id()
+            # Normalized form used to recognize questions that were already
+            # asked (same text, any case or whitespace differences).
+            norm_q = normalize_question(query)
             if generated_answer:
                 ai_answer = generated_answer
                 # The question HAS been answered (from the uploaded sources),
                 # so it must not sit in the Unanswered list. Never
                 # auto-publish: queue the AI-suggested answer in the Pending
                 # FAQ review section where the admin can approve, edit or
-                # reject it before it goes live.
-                conn.execute(
-                    'INSERT INTO qa_database (topic_id, question, answer, verbatim_quote, review_status, generated) '
-                    "VALUES (?, ?, ?, ?, 'pending', 1)",
-                    (t_id, query, generated_answer, generated_answer))
+                # reject it before it goes live. Skip the insert if this
+                # question is already pending/approved, so repeated asks do
+                # not pile up duplicate review entries for the admin.
+                already_queued = next(
+                    (row for row in conn.execute(
+                        "SELECT id, question FROM qa_database WHERE review_status IN ('pending', 'approved')")
+                     if normalize_question(row['question']) == norm_q), None)
+                if not already_queued:
+                    conn.execute(
+                        'INSERT INTO qa_database (topic_id, question, answer, verbatim_quote, review_status, generated) '
+                        "VALUES (?, ?, ?, ?, 'pending', 1)",
+                        (t_id, query, generated_answer, generated_answer))
             else:
-                conn.execute('INSERT INTO unanswered_questions (topic_id, question) VALUES (?, ?)', (t_id, query))
+                # Count repeated asks on the existing pending entry instead
+                # of creating a duplicate row for the admin.
+                existing_uq = next(
+                    (row for row in conn.execute(
+                        "SELECT id, question FROM unanswered_questions WHERE status = 'pending'")
+                     if normalize_question(row['question']) == norm_q), None)
+                if existing_uq:
+                    conn.execute('UPDATE unanswered_questions SET ask_count = ask_count + 1, '
+                                 'last_asked_at = CURRENT_TIMESTAMP WHERE id = ?', (existing_uq['id'],))
+                else:
+                    conn.execute('INSERT INTO unanswered_questions (topic_id, question) VALUES (?, ?)', (t_id, query))
                 unanswered_message = ("We could not find or interpret an answer to this question from the available texts. "
                                       "It has been sent to the admin, and an answer will be reviewed and published later.")
             conn.commit()
